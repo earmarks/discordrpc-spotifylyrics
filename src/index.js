@@ -205,10 +205,10 @@ function initTray() {
   try {
     if (process.platform === "linux") {
       const { spawn } = require("child_process");
-      const customIcon = path.join(__dirname, "..", "icon.png");
+      const customIcon = path.join(__dirname, "..", "kubo.jpg");
       const iconPath = fs.existsSync(customIcon)
         ? customIcon
-        : path.join(os.tmpdir(), "spotify-lyrics-rpc-icon.png");
+        : path.join(__dirname, "..", "kubo.jpg");
       if (!fs.existsSync(customIcon))
         try {
           fs.writeFileSync(iconPath, makeIcon(32, 29, 185, 84));
@@ -236,7 +236,7 @@ function initTray() {
     } else {
       if (!process.env.GDK_BACKEND) process.env.GDK_BACKEND = "x11";
       const SysTray = require("systray2").default;
-      const customIcon = path.join(__dirname, "..", "icon.png");
+      const customIcon = path.join(__dirname, "..", "kubo.jpg");
       let iconBase64;
       if (fs.existsSync(customIcon)) {
         iconBase64 = toIco(ensureRgbaPng(fs.readFileSync(customIcon))).toString(
@@ -506,8 +506,6 @@ function syncTick() {
   );
   updateTrayStatus(spotify ? `♪ ${spotify.song} — ${spotify.artist}` : "Idle");
 
-  const albumArtId = spotify.album_art_url?.match(/\/image\/(.+)$/)?.[1];
-
   let details, state;
   if (lyrics.length > 0) {
     details = (current || "♪").substring(0, 128);
@@ -524,7 +522,8 @@ function syncTick() {
     .setActivity({
       details,
       state,
-      largeImageKey: albumArtId ? `spotify:${albumArtId}` : undefined,
+      largeImageKey:
+        "https://raw.githubusercontent.com/enzzzh/discordrpc-spotifylyrics/29a8b293641085d63617602651ed731dc53ce599/kubo.jpg",
       largeImageText: spotify.album || spotify.song,
       startTimestamp: Math.floor((appStartTime || Date.now()) / 1000),
       instance: false,

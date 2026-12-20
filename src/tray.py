@@ -43,20 +43,31 @@ def create_indicator(icon_path=None):
     menu.show_all()
     indicator.set_menu(menu)
 
+def quit_app():
+    Gtk.main_quit()
+    return False
+
+def apply_status(text):
+    status_item.set_label(text)
+    return False
+
 def stdin_reader():
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-            if msg.get('type') == 'update-status':
-                text = msg.get('text', '')[:128]
-                GLib.idle_add(lambda t=text: status_item.set_label(t) or True)
-            elif msg.get('type') == 'exit':
-                GLib.idle_add(Gtk.main_quit)
-        except json.JSONDecodeError:
-            pass
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+                if msg.get('type') == 'update-status':
+                    text = msg.get('text', '')[:128]
+                    GLib.idle_add(apply_status, text)
+                elif msg.get('type') == 'exit':
+                    GLib.idle_add(quit_app)
+            except json.JSONDecodeError:
+                pass
+    finally:
+        GLib.idle_add(quit_app)
 
 if __name__ == '__main__':
     icon_path = sys.argv[1] if len(sys.argv) > 1 else None
