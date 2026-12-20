@@ -482,12 +482,12 @@ function syncTick() {
     (Date.now() - (spotify.timestamps?.start || Date.now())) / 1000;
 
   if (lyrics.length > 0) {
-    if (lineIndex >= lyrics.length) lineIndex = Math.max(0, lyrics.length - 2);
+    if (lineIndex >= lyrics.length) lineIndex = Math.max(0, lyrics.length - 1);
     while (
-      lineIndex < lyrics.length - 2 &&
-      lyrics[lineIndex + 2].time <= elapsed
+      lineIndex < lyrics.length - 1 &&
+      lyrics[lineIndex + 1].time <= elapsed
     ) {
-      lineIndex += 2;
+      lineIndex += 1;
     }
   }
 
