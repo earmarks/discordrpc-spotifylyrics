@@ -1,11 +1,33 @@
+use crate::ProgressStyle;
+use std::sync::atomic::{AtomicU8, Ordering};
 use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, Debug)]
 pub enum TrayEvent {
     Exit,
+    SetProgressStyle(ProgressStyle),
 }
 
-pub fn init_tray(tx: mpsc::UnboundedSender<TrayEvent>) {
+static PROGRESS_STYLE: AtomicU8 = AtomicU8::new(0);
+
+fn current_style() -> ProgressStyle {
+    if PROGRESS_STYLE.load(Ordering::Relaxed) == 1 {
+        ProgressStyle::Elapsed
+    } else {
+        ProgressStyle::Bar
+    }
+}
+
+fn set_style(style: ProgressStyle) {
+    let value = match style {
+        ProgressStyle::Bar => 0,
+        ProgressStyle::Elapsed => 1,
+    };
+    PROGRESS_STYLE.store(value, Ordering::Relaxed);
+}
+
+pub fn init_tray(tx: mpsc::UnboundedSender<TrayEvent>, style: ProgressStyle) {
+    set_style(style);
     platform::init(tx);
 }
 
@@ -19,7 +41,7 @@ pub fn shutdown() {
 
 #[cfg(windows)]
 mod platform {
-    use super::TrayEvent;
+    use super::{current_style, set_style, ProgressStyle, TrayEvent};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
@@ -50,6 +72,7 @@ mod platform {
     const MF_STRING: u32 = 0x0000;
     const MF_GRAYED: u32 = 0x0001;
     const MF_CHECKED: u32 = 0x0008;
+    const MF_POPUP: u32 = 0x0010;
     const MF_SEPARATOR: u32 = 0x0800;
     const TPM_RIGHTBUTTON: u32 = 0x0002;
     const TPM_NONOTIFY: u32 = 0x0080;
@@ -61,6 +84,8 @@ mod platform {
     const IDI_APPLICATION: usize = 32512;
     const ID_EXIT: usize = 1;
     const ID_AUTOSTART: usize = 2;
+    const ID_PROGRESS_BAR: usize = 3;
+    const ID_PROGRESS_TIME: usize = 4;
     const TRAY_UID: u32 = 1;
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_VALUE: &str = "SpotifyLyricsRpc";
@@ -303,6 +328,33 @@ mod platform {
             let autostart_flags = MF_STRING | if autostart_enabled() { MF_CHECKED } else { 0 };
             let autostart_w = wide("Start with Windows");
             AppendMenuW(menu, autostart_flags, ID_AUTOSTART, autostart_w.as_ptr());
+            let progress_menu = CreatePopupMenu();
+            if !progress_menu.is_null() {
+                let style = current_style();
+                let bar_flags = MF_STRING
+                    | if style == ProgressStyle::Bar {
+                        MF_CHECKED
+                    } else {
+                        0
+                    };
+                let bar_w = wide("Progress bar");
+                AppendMenuW(progress_menu, bar_flags, ID_PROGRESS_BAR, bar_w.as_ptr());
+                let time_flags = MF_STRING
+                    | if style == ProgressStyle::Elapsed {
+                        MF_CHECKED
+                    } else {
+                        0
+                    };
+                let time_w = wide("Elapsed time");
+                AppendMenuW(progress_menu, time_flags, ID_PROGRESS_TIME, time_w.as_ptr());
+                let progress_w = wide("Progress display");
+                AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    progress_menu as usize,
+                    progress_w.as_ptr(),
+                );
+            }
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             let exit_w = wide("Exit");
             AppendMenuW(menu, MF_STRING, ID_EXIT, exit_w.as_ptr());
@@ -320,12 +372,23 @@ mod platform {
             );
             PostMessageW(hwnd, WM_NULL, 0, 0);
             DestroyMenu(menu);
-            if cmd as usize == ID_EXIT {
+            let cmd = cmd as usize;
+            if cmd == ID_EXIT {
                 if let Some(tx) = EVENT_TX.get() {
                     let _ = tx.send(TrayEvent::Exit);
                 }
-            } else if cmd as usize == ID_AUTOSTART {
+            } else if cmd == ID_AUTOSTART {
                 set_autostart(!autostart_enabled());
+            } else if cmd == ID_PROGRESS_BAR || cmd == ID_PROGRESS_TIME {
+                let style = if cmd == ID_PROGRESS_BAR {
+                    ProgressStyle::Bar
+                } else {
+                    ProgressStyle::Elapsed
+                };
+                set_style(style);
+                if let Some(tx) = EVENT_TX.get() {
+                    let _ = tx.send(TrayEvent::SetProgressStyle(style));
+                }
             }
         }
     }
@@ -490,8 +553,8 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::TrayEvent;
-    use ksni::menu::StandardItem;
+    use super::{current_style, set_style, ProgressStyle, TrayEvent};
+    use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
     use ksni::{MenuItem, ToolTip, Tray, TrayMethods};
     use std::sync::{Arc, Mutex, OnceLock};
     use tokio::sync::mpsc;
@@ -544,6 +607,34 @@ mod platform {
                 enabled: false,
                 ..Default::default()
             };
+            let style = current_style();
+            let progress_bar = CheckmarkItem {
+                label: "Progress bar".to_string(),
+                checked: style == ProgressStyle::Bar,
+                activate: Box::new(|this: &mut Self| {
+                    set_style(ProgressStyle::Bar);
+                    let _ = this
+                        .tx
+                        .send(TrayEvent::SetProgressStyle(ProgressStyle::Bar));
+                }),
+                ..Default::default()
+            };
+            let elapsed_time = CheckmarkItem {
+                label: "Elapsed time".to_string(),
+                checked: style == ProgressStyle::Elapsed,
+                activate: Box::new(|this: &mut Self| {
+                    set_style(ProgressStyle::Elapsed);
+                    let _ = this
+                        .tx
+                        .send(TrayEvent::SetProgressStyle(ProgressStyle::Elapsed));
+                }),
+                ..Default::default()
+            };
+            let progress = SubMenu {
+                label: "Progress display".to_string(),
+                submenu: vec![progress_bar.into(), elapsed_time.into()],
+                ..Default::default()
+            };
             let exit = StandardItem {
                 label: "Exit".to_string(),
                 icon_name: "application-exit".to_string(),
@@ -556,6 +647,7 @@ mod platform {
                 status.into(),
                 MenuItem::Separator,
                 version.into(),
+                progress.into(),
                 MenuItem::Separator,
                 exit.into(),
             ]

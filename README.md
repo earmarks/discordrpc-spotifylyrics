@@ -7,10 +7,13 @@ It reads the current Spotify track from the system media session (Windows SMTC /
 How to close:
 right-click the tray icon and choose Exit.
 
-Cache:
-Lyrics cache is stored in the standard per-user cache folder:
-Windows: %LOCALAPPDATA%\spotify-lyrics-rpc\lyrics-cache.json
-Linux: $XDG_CACHE_HOME/spotify-lyrics-rpc/lyrics-cache.json or ~/.cache/spotify-lyrics-rpc/lyrics-cache.json
+Progress display:
+right-click the tray icon, open Progress display, and choose either Progress bar (default) or Elapsed time (a count-up timer with no progress bar).
+
+Cache and settings:
+Lyrics cache and settings are stored in the standard per-user cache folder:
+Windows: %LOCALAPPDATA%\spotify-lyrics-rpc\lyrics-cache.json and settings.json
+Linux: $XDG_CACHE_HOME/spotify-lyrics-rpc/lyrics-cache.json and settings.json (or ~/.cache/spotify-lyrics-rpc/)
 
 Updates:
 The app updates itself automatically from newer GitHub releases.

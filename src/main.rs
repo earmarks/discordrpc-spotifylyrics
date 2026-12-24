@@ -18,6 +18,20 @@ use tokio::sync::{mpsc, watch};
 
 const CLIENT_ID: &str = "1126057621254852678";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProgressStyle {
+    #[default]
+    Bar,
+    Elapsed,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Settings {
+    #[serde(default)]
+    progress_style: ProgressStyle,
+}
+
 #[derive(Clone, Debug)]
 struct SpotifyTimestamps {
     start: Option<i64>,
@@ -50,6 +64,11 @@ struct AppState {
     lyric_cache: HashMap<String, Option<String>>,
     lyric_cache_order: VecDeque<String>,
     cache_path: PathBuf,
+    progress_style: ProgressStyle,
+    settings_path: PathBuf,
+    media_position_ms: i64,
+    media_duration_ms: i64,
+    media_sampled_at_ms: i64,
 }
 
 struct App {
@@ -252,6 +271,22 @@ fn save_cache(cache: &HashMap<String, Option<String>>, path: &PathBuf) {
     }
 }
 
+fn load_settings(path: &PathBuf) -> Settings {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(path: &PathBuf, settings: &Settings) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(data) = serde_json::to_string(settings) {
+        let _ = fs::write(path, data);
+    }
+}
+
 fn anchor_timestamps(now: i64, position_ms: i64, duration_ms: i64) -> SpotifyTimestamps {
     let pos = position_ms.max(0);
     let start = now - pos;
@@ -288,6 +323,7 @@ fn build_activity(
     details: &str,
     state: &str,
     third: Option<&str>,
+    progress_style: ProgressStyle,
 ) -> Value {
     let mut activity = serde_json::Map::new();
     activity.insert("name".to_string(), json!("Spotify"));
@@ -308,10 +344,12 @@ fn build_activity(
     let mut timestamps = serde_json::Map::new();
     if let Some(t) = &spotify.timestamps {
         if let Some(start) = t.start {
-            timestamps.insert("start".to_string(), json!(start));
+            timestamps.insert("start".to_string(), json!(start / 1000));
         }
-        if let Some(end) = t.end {
-            timestamps.insert("end".to_string(), json!(end));
+        if progress_style == ProgressStyle::Bar {
+            if let Some(end) = t.end {
+                timestamps.insert("end".to_string(), json!(end / 1000));
+            }
         }
     }
     if !timestamps.is_empty() {
@@ -365,13 +403,35 @@ fn lyric_index_at(lines: &[lyrics::Line], elapsed: f64) -> usize {
 
 async fn sync_tick(app: &Arc<App>) {
     let now = now_ms();
-    let (details, state, third_text, spotify_for_activity) = {
+    let (details, state, third_text, spotify_for_activity, progress_style) = {
         let mut st = app.state.lock().unwrap();
-        let Some(spotify) = st.spotify.clone() else {
+        let Some(mut spotify) = st.spotify.clone() else {
             return;
         };
         if st.paused {
             return;
+        }
+        if st.media_sampled_at_ms > 0 {
+            let mut actual = st.media_position_ms
+                + (now - st.media_sampled_at_ms).max(0);
+            if st.media_duration_ms > 0 {
+                actual = actual.min(st.media_duration_ms);
+            }
+            let predicted = predicted_position_ms(&spotify.timestamps, now);
+            let threshold = if st.progress_style == ProgressStyle::Elapsed {
+                500
+            } else {
+                1000
+            };
+            if (actual - predicted).abs() > threshold {
+                let ts = anchor_timestamps(now, actual, st.media_duration_ms);
+                spotify.timestamps = Some(ts.clone());
+                if let Some(current) = st.spotify.as_mut() {
+                    current.timestamps = Some(ts);
+                }
+                st.last_sent = None;
+                st.last_sent_index = usize::MAX;
+            }
         }
         let elapsed = elapsed_seconds(&spotify, now);
         if !st.lyrics.is_empty() {
@@ -392,9 +452,9 @@ async fn sync_tick(app: &Arc<App>) {
             current,
             second.clone().unwrap_or_default()
         );
-        if st.last_sent.as_deref() == Some(pair_key.as_str())
-            && st.last_sent_index == st.line_index
-        {
+        let pair_changed = st.last_sent.as_deref() != Some(pair_key.as_str())
+            || st.last_sent_index != st.line_index;
+        if !pair_changed {
             return;
         }
         st.last_sent = Some(pair_key);
@@ -431,13 +491,14 @@ async fn sync_tick(app: &Arc<App>) {
         } else {
             (title, "Lyrics not found".to_string(), None)
         };
-        (details, state, third_text, spotify)
+        (details, state, third_text, spotify, st.progress_style)
     };
     let activity = build_activity(
         &spotify_for_activity,
         &details,
         &state,
         third_text.as_deref(),
+        progress_style,
     );
     send_rpc(app, activity);
 }
@@ -800,6 +861,9 @@ fn clear_track_state(st: &mut AppState) -> bool {
     st.paused = false;
     st.paused_position_ms = 0;
     st.fetch_id += 1;
+    st.media_position_ms = 0;
+    st.media_duration_ms = 0;
+    st.media_sampled_at_ms = 0;
     had
 }
 
@@ -846,6 +910,9 @@ async fn handle_track(app: Arc<App>, poll: media::MediaPoll) {
     let (action, retry_id) = {
         let mut st = app.state.lock().unwrap();
         st.idle_since = 0;
+        st.media_position_ms = reported_pos_ms;
+        st.media_duration_ms = duration_ms;
+        st.media_sampled_at_ms = now;
         let mut retry_id: Option<u64> = None;
         let same_track = st.last_spotify_key.as_deref() == Some(key.as_str())
             && st.spotify.is_some();
@@ -1039,6 +1106,8 @@ async fn main() {
         }
     }
     let (lyric_cache, lyric_cache_order) = load_cache(&cache_path);
+    let settings_path = cache_path.with_file_name("settings.json");
+    let settings = load_settings(&settings_path);
     let http = reqwest::Client::builder()
         .user_agent(format!("spotify-lyrics-rpc/{}", env!("CARGO_PKG_VERSION")))
         .build()
@@ -1046,7 +1115,7 @@ async fn main() {
     let (rpc_tx, rpc_rx) = watch::channel::<Value>(Value::Null);
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<tray::TrayEvent>();
     let (media_tx, mut media_rx) = mpsc::unbounded_channel::<media::MediaPoll>();
-    tray::init_tray(tray_tx);
+    tray::init_tray(tray_tx, settings.progress_style);
     media::spawn(media_tx);
     let latest_activity = Arc::new(Mutex::new(Value::Null));
     let app = Arc::new(App {
@@ -1067,6 +1136,11 @@ async fn main() {
             lyric_cache,
             lyric_cache_order,
             cache_path,
+            progress_style: settings.progress_style,
+            settings_path,
+            media_position_ms: 0,
+            media_duration_ms: 0,
+            media_sampled_at_ms: 0,
         }),
         rpc_tx,
         latest_activity: latest_activity.clone(),
@@ -1098,8 +1172,29 @@ async fn main() {
                 }
             }
             event = tray_rx.recv() => {
-                if let Some(tray::TrayEvent::Exit) = event {
-                    break;
+                match event {
+                    Some(tray::TrayEvent::Exit) => break,
+                    Some(tray::TrayEvent::SetProgressStyle(style)) => {
+                        let changed = {
+                            let mut st = app.state.lock().unwrap();
+                            if st.progress_style != style {
+                                st.progress_style = style;
+                                st.last_sent = None;
+                                st.last_sent_index = usize::MAX;
+                                save_settings(
+                                    &st.settings_path,
+                                    &Settings { progress_style: style },
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if changed {
+                            sync_tick(&app).await;
+                        }
+                    }
+                    None => {}
                 }
             }
             _ = tokio::signal::ctrl_c() => {
