@@ -1,11 +1,13 @@
-this program will grab the current playing song from lanyards api, you will need to have your spotify connected to your discord and be in the lanyard discord server - https://discord.gg/lanyard
+Spotify lyrics RPC, rewritten in Rust as a lightweight tray app with no window.
 
-how to use:
-windows : open start.bat
-linux : open terminal and run "./start.sh"
+It reads the current Spotify track from Lanyard, fetches synced lyrics from LRCLIB, and displays three synced lyric lines in Discord by cloning the Spotify activity.
 
-how to close: 
-right click system tray icon
+How to use:
+Windows: run start.bat
+Linux/macOS: run ./start.sh
 
-how it works: 
-current playing song from lanyard api > lrclib > program > discord application that will show the current lyrics
+How to close:
+right-click the tray icon and choose Exit.
+
+How it works:
+Lanyard Spotify presence > LRCLIB > Rust tray app > Discord activity

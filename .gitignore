@@ -1,4 +1,6 @@
-node_modules/
+target/
+*.exe
+*.old.exe
 id
 lyrics-cache.json
 __pycache__/
