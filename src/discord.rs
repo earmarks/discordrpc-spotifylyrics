@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -183,5 +184,5 @@ pub async fn run(
 }
 
 pub fn log(msg: &str) {
-    println!("{}", msg);
+    let _ = writeln!(std::io::stdout(), "{}", msg);
 }

@@ -174,7 +174,9 @@ fn spawn_detached(path: &Path, dir: &Path) {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let _ = cmd.spawn();
+    if let Err(e) = cmd.spawn() {
+        crate::log(&format!("[update] could not restart: {}", e));
+    }
 }
 
 async fn find_release(client: &reqwest::Client) -> Result<Option<((u64, u64, u64), String, Value)>, String> {

@@ -62,7 +62,13 @@ mod platform {
         let user = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
             .unwrap_or_else(|_| "user".to_string());
-        std::env::temp_dir().join(format!("spotify-lyrics-rpc-{}.sock", user))
+        let name = format!("spotify-lyrics-rpc-{}.sock", user);
+        if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+            if !runtime.is_empty() {
+                return PathBuf::from(runtime).join(name);
+            }
+        }
+        std::env::temp_dir().join(name)
     }
 
     pub fn try_acquire() -> bool {

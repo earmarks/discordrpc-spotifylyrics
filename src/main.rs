@@ -10,6 +10,7 @@ mod updater;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,6 +28,7 @@ struct SpotifyTimestamps {
 struct Spotify {
     song: String,
     artist: String,
+    album: String,
     album_art_url: Option<String>,
     timestamps: Option<SpotifyTimestamps>,
 }
@@ -39,6 +41,7 @@ struct AppState {
     last_sent_index: usize,
     fetch_id: u64,
     fetching: bool,
+    lyric_retry_at: i64,
     paused: bool,
     paused_position_ms: i64,
     presence_active: bool,
@@ -67,7 +70,7 @@ fn log(msg: &str) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    println!("[{}] {}", secs, msg);
+    let _ = writeln!(std::io::stdout(), "[{}] {}", secs, msg);
 }
 
 #[cfg(windows)]
@@ -346,8 +349,8 @@ fn clear_rpc(app: &Arc<App>) {
         was
     };
     if was_active {
-        *app.latest_activity.lock().unwrap() = Value::Null;
-        let _ = app.rpc_tx.send(Value::Null);
+        *app.latest_activity.lock().unwrap() = json!({});
+        let _ = app.rpc_tx.send(json!({}));
     }
 }
 
@@ -422,6 +425,8 @@ async fn sync_tick(app: &Arc<App>) {
             )
         } else if st.fetching {
             (title, "Fetching lyrics...".to_string(), None)
+        } else if st.lyric_retry_at > now {
+            (title, "Lyrics unavailable".to_string(), None)
         } else {
             (title, "Lyrics not found".to_string(), None)
         };
@@ -457,6 +462,7 @@ async fn fetch_lyrics(
             }
             cache_touch(&mut st, &cache_key);
             st.fetching = false;
+            st.lyric_retry_at = 0;
             if let Some(lrc) = cached {
                 st.lyrics = lyrics::parse_lrc(&lrc);
                 st.line_index = 0;
@@ -483,6 +489,7 @@ async fn fetch_lyrics(
         match outcome {
             lyrics::FetchOutcome::Synced(lrc) => {
                 st.fetching = false;
+                st.lyric_retry_at = 0;
                 cache_insert(&mut st, cache_key.clone(), Some(lrc.clone()));
                 save_cache(&st.lyric_cache, &st.cache_path);
                 st.lyrics = lyrics::parse_lrc(&lrc);
@@ -493,6 +500,7 @@ async fn fetch_lyrics(
             }
             lyrics::FetchOutcome::NoLyrics => {
                 st.fetching = false;
+                st.lyric_retry_at = 0;
                 cache_insert(&mut st, cache_key.clone(), None);
                 save_cache(&st.lyric_cache, &st.cache_path);
                 st.last_sent = None;
@@ -501,6 +509,7 @@ async fn fetch_lyrics(
             lyrics::FetchOutcome::Error(err) => {
                 log(&format!("[lyrics] fetch #{} — error: {}", id, err));
                 st.fetching = false;
+                st.lyric_retry_at = now_ms() + 30_000;
                 st.last_sent = None;
                 st.last_sent_index = usize::MAX;
             }
@@ -774,9 +783,10 @@ fn clear_track_state(st: &mut AppState) -> bool {
     had
 }
 
-async fn handle_track(app: Arc<App>, snapshot: Option<media::TrackSnapshot>) {
-    let snapshot = match snapshot {
-        Some(s) if !s.title.trim().is_empty() => s,
+async fn handle_track(app: Arc<App>, poll: media::MediaPoll) {
+    let snapshot = match poll {
+        media::MediaPoll::Track(s) if !s.title.trim().is_empty() => s,
+        media::MediaPoll::Unknown => return,
         _ => {
             let had = {
                 let mut st = app.state.lock().unwrap();
@@ -804,11 +814,12 @@ async fn handle_track(app: Arc<App>, snapshot: Option<media::TrackSnapshot>) {
         snapshot.artist.trim(),
         snapshot.album.trim()
     );
-    let action = {
+    let (action, retry_id) = {
         let mut st = app.state.lock().unwrap();
+        let mut retry_id: Option<u64> = None;
         let same_track = st.last_spotify_key.as_deref() == Some(key.as_str())
             && st.spotify.is_some();
-        if !snapshot.playing {
+        let action = if !snapshot.playing {
             if same_track {
                 if !st.paused {
                     st.paused = true;
@@ -890,6 +901,17 @@ async fn handle_track(app: Arc<App>, snapshot: Option<media::TrackSnapshot>) {
                     refresh = true;
                 }
             }
+            if st.lyrics.is_empty()
+                && !st.fetching
+                && st.lyric_retry_at != 0
+                && now >= st.lyric_retry_at
+            {
+                st.lyric_retry_at = 0;
+                st.fetching = true;
+                st.fetch_id += 1;
+                retry_id = Some(st.fetch_id);
+                refresh = true;
+            }
             if refresh {
                 st.last_sent = None;
                 st.last_sent_index = usize::MAX;
@@ -912,6 +934,7 @@ async fn handle_track(app: Arc<App>, snapshot: Option<media::TrackSnapshot>) {
             st.spotify = Some(Spotify {
                 song: snapshot.title.clone(),
                 artist: snapshot.artist.clone(),
+                album: snapshot.album.clone(),
                 album_art_url: None,
                 timestamps: Some(anchor_timestamps(now, reported_pos_ms, duration_ms)),
             });
@@ -924,7 +947,8 @@ async fn handle_track(app: Arc<App>, snapshot: Option<media::TrackSnapshot>) {
             st.paused_position_ms = 0;
             st.fetch_id += 1;
             TrackAction::New { id: st.fetch_id }
-        }
+        };
+        (action, retry_id)
     };
     match action {
         TrackAction::Same => {}
@@ -938,6 +962,17 @@ async fn handle_track(app: Arc<App>, snapshot: Option<media::TrackSnapshot>) {
             let song = snapshot.title.clone();
             let artist = snapshot.artist.clone();
             let album = snapshot.album.clone();
+            tokio::spawn(load_track(app.clone(), song, artist, album, id));
+        }
+    }
+    if let Some(id) = retry_id {
+        let params = {
+            let st = app.state.lock().unwrap();
+            st.spotify
+                .as_ref()
+                .map(|s| (s.song.clone(), s.artist.clone(), s.album.clone()))
+        };
+        if let Some((song, artist, album)) = params {
             tokio::spawn(load_track(app.clone(), song, artist, album, id));
         }
     }
@@ -973,12 +1008,12 @@ async fn main() {
         .user_agent(format!("spotify-lyrics-rpc/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("http client");
-    let (rpc_tx, rpc_rx) = watch::channel::<Value>(Value::Null);
+    let (rpc_tx, rpc_rx) = watch::channel::<Value>(json!({}));
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<tray::TrayEvent>();
-    let (media_tx, mut media_rx) = mpsc::unbounded_channel::<Option<media::TrackSnapshot>>();
+    let (media_tx, mut media_rx) = mpsc::unbounded_channel::<media::MediaPoll>();
     tray::init_tray(tray_tx);
     media::spawn(media_tx);
-    let latest_activity = Arc::new(Mutex::new(Value::Null));
+    let latest_activity = Arc::new(Mutex::new(json!({})));
     let app = Arc::new(App {
         state: Mutex::new(AppState {
             spotify: None,
@@ -988,6 +1023,7 @@ async fn main() {
             last_sent_index: usize::MAX,
             fetch_id: 0,
             fetching: false,
+            lyric_retry_at: 0,
             paused: false,
             paused_position_ms: 0,
             presence_active: false,
@@ -1020,9 +1056,9 @@ async fn main() {
                     trim_memory();
                 }
             }
-            snapshot = media_rx.recv() => {
-                if let Some(snapshot) = snapshot {
-                    handle_track(app.clone(), snapshot).await;
+            poll = media_rx.recv() => {
+                if let Some(poll) = poll {
+                    handle_track(app.clone(), poll).await;
                 }
             }
             event = tray_rx.recv() => {
@@ -1036,8 +1072,8 @@ async fn main() {
         }
     }
 
-    *app.latest_activity.lock().unwrap() = Value::Null;
-    let _ = app.rpc_tx.send(Value::Null);
+    *app.latest_activity.lock().unwrap() = json!({});
+    let _ = app.rpc_tx.send(json!({}));
     tokio::time::sleep(Duration::from_millis(300)).await;
     tray::shutdown();
 }

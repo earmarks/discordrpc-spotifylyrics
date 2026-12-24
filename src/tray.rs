@@ -571,7 +571,7 @@ mod platform {
                     let _ = HANDLE.set(Arc::new(handle));
                 }
                 Err(err) => {
-                    println!("[tray] failed to start: {}", err);
+                    crate::log(&format!("[tray] failed to start: {}", err));
                 }
             }
         });
@@ -606,7 +606,7 @@ mod platform {
     use tokio::sync::mpsc;
 
     pub fn init(_tx: mpsc::UnboundedSender<TrayEvent>) {
-        println!("[tray] tray icon is only available on Windows and Linux");
+        crate::log("[tray] tray icon is only available on Windows and Linux");
     }
 
     pub fn update_tip(_text: &str) {}

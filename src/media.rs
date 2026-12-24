@@ -11,9 +11,16 @@ pub struct TrackSnapshot {
     pub duration_ms: i64,
 }
 
+#[derive(Clone, Debug)]
+pub enum MediaPoll {
+    Track(TrackSnapshot),
+    Idle,
+    Unknown,
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::TrackSnapshot;
+    use super::{MediaPoll, TrackSnapshot};
     use std::time::{SystemTime, UNIX_EPOCH};
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager,
@@ -40,9 +47,12 @@ mod imp {
 
     pub fn now_playing(
         manager: &GlobalSystemMediaTransportControlsSessionManager,
-    ) -> Option<TrackSnapshot> {
-        let sessions = manager.GetSessions().ok()?;
+    ) -> MediaPoll {
+        let Ok(sessions) = manager.GetSessions() else {
+            return MediaPoll::Unknown;
+        };
         let mut spotify = None;
+        let mut saw_spotify = false;
         for candidate in sessions {
             let app_id = candidate
                 .SourceAppUserModelId()
@@ -51,6 +61,7 @@ mod imp {
             if !app_id.contains("spotify") {
                 continue;
             }
+            saw_spotify = true;
             let Some(op) = candidate.TryGetMediaPropertiesAsync().ok() else {
                 continue;
             };
@@ -70,22 +81,36 @@ mod imp {
             spotify = Some((candidate, props));
             break;
         }
-        let (session, props) = spotify?;
+        let Some((session, props)) = spotify else {
+            return if saw_spotify {
+                MediaPoll::Unknown
+            } else {
+                MediaPoll::Idle
+            };
+        };
         let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
         if title.trim().is_empty() {
-            return None;
+            return MediaPoll::Idle;
         }
         let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
         let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
-        let info = session.GetPlaybackInfo().ok()?;
-        let status = info.PlaybackStatus().ok()?;
+        let Ok(info) = session.GetPlaybackInfo() else {
+            return MediaPoll::Unknown;
+        };
+        let Ok(status) = info.PlaybackStatus() else {
+            return MediaPoll::Unknown;
+        };
         let playing =
             status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-        let timeline = session.GetTimelineProperties().ok()?;
+        let Ok(timeline) = session.GetTimelineProperties() else {
+            return MediaPoll::Unknown;
+        };
         let start_ticks = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
         let end_ticks = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
         let pos_ticks = timeline.Position().map(|t| t.Duration).unwrap_or(0);
-        let last_updated = timeline.LastUpdatedTime().ok()?;
+        let Ok(last_updated) = timeline.LastUpdatedTime() else {
+            return MediaPoll::Unknown;
+        };
         let last_unix_ms = last_updated.UniversalTime / 10_000 - 11_644_473_600_000;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -103,7 +128,7 @@ mod imp {
         } else {
             (pos_ms - start_ms).max(0)
         };
-        Some(TrackSnapshot {
+        MediaPoll::Track(TrackSnapshot {
             title,
             artist,
             album,
@@ -116,7 +141,7 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::TrackSnapshot;
+    use super::{MediaPoll, TrackSnapshot};
     use std::collections::HashMap;
     use zbus::zvariant::OwnedValue;
 
@@ -169,7 +194,7 @@ mod imp {
     async fn query_player(
         conn: &zbus::Connection,
         name: &str,
-    ) -> Option<TrackSnapshot> {
+    ) -> Result<Option<TrackSnapshot>, ()> {
         let proxy = zbus::Proxy::new(
             conn,
             name,
@@ -177,16 +202,21 @@ mod imp {
             "org.mpris.MediaPlayer2.Player",
         )
         .await
-        .ok()?;
-        let status: String = proxy.get_property("PlaybackStatus").await.ok()?;
-        let metadata: HashMap<String, OwnedValue> =
-            proxy.get_property("Metadata").await.ok()?;
+        .map_err(|_| ())?;
+        let status: String = proxy
+            .get_property("PlaybackStatus")
+            .await
+            .map_err(|_| ())?;
+        let metadata: HashMap<String, OwnedValue> = proxy
+            .get_property("Metadata")
+            .await
+            .map_err(|_| ())?;
         let title = metadata
             .get("xesam:title")
             .and_then(as_text)
             .unwrap_or_default();
         if title.trim().is_empty() {
-            return None;
+            return Ok(None);
         }
         let artist = metadata
             .get("xesam:artist")
@@ -210,19 +240,25 @@ mod imp {
         if duration_ms > 0 {
             position_ms = position_ms.min(duration_ms);
         }
-        Some(TrackSnapshot {
+        Ok(Some(TrackSnapshot {
             title,
             artist,
             album,
             playing: status == "Playing",
             position_ms,
             duration_ms,
-        })
+        }))
     }
 
-    pub async fn now_playing(conn: &zbus::Connection) -> Option<TrackSnapshot> {
-        let dbus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
-        let names = dbus.list_names().await.ok()?;
+    pub async fn now_playing(conn: &zbus::Connection) -> MediaPoll {
+        let dbus = match zbus::fdo::DBusProxy::new(conn).await {
+            Ok(d) => d,
+            Err(_) => return MediaPoll::Unknown,
+        };
+        let names = match dbus.list_names().await {
+            Ok(n) => n,
+            Err(_) => return MediaPoll::Unknown,
+        };
         let mut players: Vec<String> = names
             .iter()
             .map(|n| n.to_string())
@@ -234,26 +270,29 @@ mod imp {
             .collect();
         players.sort();
         for name in players {
-            if let Some(snapshot) = query_player(conn, &name).await {
-                return Some(snapshot);
+            match query_player(conn, &name).await {
+                Ok(Some(snapshot)) => return MediaPoll::Track(snapshot),
+                Ok(None) => return MediaPoll::Idle,
+                Err(_) => return MediaPoll::Unknown,
             }
         }
-        None
+        MediaPoll::Idle
     }
 }
 
 #[cfg(windows)]
-pub fn spawn(tx: mpsc::UnboundedSender<Option<TrackSnapshot>>) {
+pub fn spawn(tx: mpsc::UnboundedSender<MediaPoll>) {
     std::thread::spawn(move || {
         let mut manager = imp::request_manager();
         loop {
             if manager.is_none() {
                 manager = imp::request_manager();
             }
-            let snapshot = manager
-                .as_ref()
-                .and_then(|m| imp::now_playing(m));
-            if tx.send(snapshot).is_err() {
+            let poll = match manager.as_ref() {
+                Some(m) => imp::now_playing(m),
+                None => MediaPoll::Unknown,
+            };
+            if tx.send(poll).is_err() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -262,18 +301,18 @@ pub fn spawn(tx: mpsc::UnboundedSender<Option<TrackSnapshot>>) {
 }
 
 #[cfg(target_os = "linux")]
-pub fn spawn(tx: mpsc::UnboundedSender<Option<TrackSnapshot>>) {
+pub fn spawn(tx: mpsc::UnboundedSender<MediaPoll>) {
     tokio::spawn(async move {
         let mut conn: Option<zbus::Connection> = None;
         loop {
             if conn.is_none() {
                 conn = zbus::Connection::session().await.ok();
             }
-            let snapshot = match &conn {
+            let poll = match &conn {
                 Some(c) => imp::now_playing(c).await,
-                None => None,
+                None => MediaPoll::Unknown,
             };
-            if tx.send(snapshot).is_err() {
+            if tx.send(poll).is_err() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -282,6 +321,6 @@ pub fn spawn(tx: mpsc::UnboundedSender<Option<TrackSnapshot>>) {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn spawn(tx: mpsc::UnboundedSender<Option<TrackSnapshot>>) {
+pub fn spawn(tx: mpsc::UnboundedSender<MediaPoll>) {
     drop(tx);
 }
