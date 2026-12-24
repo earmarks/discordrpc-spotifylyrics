@@ -2,11 +2,10 @@
 
 mod discord;
 mod lyrics;
+mod media;
 mod tray;
 mod updater;
 
-use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -14,32 +13,21 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message;
 
 const CLIENT_ID: &str = "1126057621254852678";
-const LANYARD_URL: &str = "wss://api.lanyard.rest/socket";
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug)]
 struct SpotifyTimestamps {
-    #[serde(default)]
     start: Option<i64>,
-    #[serde(default)]
     end: Option<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug)]
 struct Spotify {
-    #[serde(default)]
     song: String,
-    #[serde(default)]
     artist: String,
-    #[serde(default)]
-    album: String,
-    #[serde(default)]
     album_art_url: Option<String>,
-    #[serde(default)]
     track_id: Option<String>,
-    #[serde(default)]
     timestamps: Option<SpotifyTimestamps>,
 }
 
@@ -52,10 +40,6 @@ struct AppState {
     fetch_id: u64,
     fetching: bool,
     last_spotify_key: Option<String>,
-    awaiting_native: bool,
-    own_details: Option<String>,
-    own_state: Option<String>,
-    own_third: Option<String>,
     lyric_cache: HashMap<String, Option<String>>,
     cache_path: PathBuf,
 }
@@ -65,7 +49,6 @@ struct App {
     rpc_tx: mpsc::UnboundedSender<Value>,
     latest_activity: Arc<Mutex<Value>>,
     http: reqwest::Client,
-    user_id: String,
 }
 
 fn now_ms() -> i64 {
@@ -98,6 +81,19 @@ fn field_text(text: &str, fallback: &str) -> String {
     }
 }
 
+fn encode_query(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        let ch = byte as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~') {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
 fn find_app_dir() -> PathBuf {
     let mut candidates = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
@@ -116,7 +112,10 @@ fn find_app_dir() -> PathBuf {
     }
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     for dir in &candidates {
-        if dir.join("id").is_file() {
+        if dir.join("Cargo.toml").is_file()
+            || dir.join("icon.ico").is_file()
+            || dir.join("spotify-lyrics-rpc.exe").is_file()
+        {
             return dir.clone();
         }
     }
@@ -124,6 +123,55 @@ fn find_app_dir() -> PathBuf {
         .into_iter()
         .next()
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn lyrics_cache_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+        {
+            return PathBuf::from(base)
+                .join("spotify-lyrics-rpc")
+                .join("lyrics-cache.json");
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(home)
+                .join("AppData")
+                .join("Local")
+                .join("spotify-lyrics-rpc")
+                .join("lyrics-cache.json");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("spotify-lyrics-rpc")
+                .join("lyrics-cache.json");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(cache) = std::env::var_os("XDG_CACHE_HOME") {
+            if !cache.is_empty() {
+                return PathBuf::from(cache)
+                    .join("spotify-lyrics-rpc")
+                    .join("lyrics-cache.json");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("spotify-lyrics-rpc")
+                .join("lyrics-cache.json");
+        }
+    }
+    std::env::temp_dir()
+        .join("spotify-lyrics-rpc")
+        .join("lyrics-cache.json")
 }
 
 fn load_cache(path: &PathBuf) -> HashMap<String, Option<String>> {
@@ -134,6 +182,9 @@ fn load_cache(path: &PathBuf) -> HashMap<String, Option<String>> {
 }
 
 fn save_cache(cache: &HashMap<String, Option<String>>, path: &PathBuf) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     if let Ok(data) = serde_json::to_string(cache) {
         let _ = fs::write(path, data);
     }
@@ -156,16 +207,18 @@ fn build_activity(
 ) -> Value {
     let mut activity = serde_json::Map::new();
     activity.insert("name".to_string(), json!("Spotify"));
-    if let Some(track_id) = &spotify.track_id {
-        if !track_id.is_empty() {
-            let url = format!("https://open.spotify.com/track/{}", track_id);
-            activity.insert(
-                "buttons".to_string(),
-                json!([{ "label": "Listen on Spotify", "url": url }]),
-            );
-            activity.insert("details_url".to_string(), json!(url));
-        }
-    }
+    let url = match spotify.track_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(track_id) => format!("https://open.spotify.com/track/{}", track_id),
+        None => format!(
+            "https://open.spotify.com/search/{}",
+            encode_query(&format!("{} {}", spotify.song, spotify.artist))
+        ),
+    };
+    activity.insert(
+        "buttons".to_string(),
+        json!([{ "label": "Listen on Spotify", "url": url }]),
+    );
+    activity.insert("details_url".to_string(), json!(url));
     activity.insert("type".to_string(), json!(2));
     activity.insert("status_display_type".to_string(), json!(2));
     activity.insert("details".to_string(), json!(details));
@@ -209,9 +262,6 @@ async fn sync_tick(app: &Arc<App>) {
     let now = now_ms();
     let (details, state, third_text, spotify_for_activity) = {
         let mut st = app.state.lock().unwrap();
-        if st.awaiting_native {
-            return;
-        }
         let Some(spotify) = st.spotify.clone() else {
             return;
         };
@@ -275,9 +325,6 @@ async fn sync_tick(app: &Arc<App>) {
         } else {
             (title, "Lyrics not found".to_string(), None)
         };
-        st.own_details = Some(details.clone());
-        st.own_state = Some(state.clone());
-        st.own_third = third_text.clone();
         (details, state, third_text, spotify)
     };
     let activity = build_activity(
@@ -361,17 +408,98 @@ async fn fetch_lyrics(
     sync_tick(&app).await;
 }
 
-async fn handle_spotify(app: Arc<App>, incoming: Option<Spotify>) {
-    let spotify = match incoming {
-        Some(s) if !s.song.is_empty() => s,
+async fn lookup_art(
+    client: &reqwest::Client,
+    song: &str,
+    artist: &str,
+) -> Option<String> {
+    let term = format!("{} {}", song, artist);
+    if let Ok(res) = client
+        .get("https://itunes.apple.com/search")
+        .query(&[
+            ("term", term.as_str()),
+            ("media", "music"),
+            ("entity", "song"),
+            ("limit", "1"),
+        ])
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    {
+        if res.status().is_success() {
+            if let Ok(v) = res.json::<Value>().await {
+                if let Some(url) = v
+                    .pointer("/results/0/artworkUrl100")
+                    .and_then(|x| x.as_str())
+                {
+                    return Some(url.replace("100x100", "600x600"));
+                }
+            }
+        }
+    }
+    let q = format!("track:\"{}\" artist:\"{}\"", song, artist);
+    if let Ok(res) = client
+        .get("https://api.deezer.com/search")
+        .query(&[("q", q.as_str()), ("limit", "1")])
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    {
+        if res.status().is_success() {
+            if let Ok(v) = res.json::<Value>().await {
+                if let Some(url) = v
+                    .pointer("/data/0/album/cover_xl")
+                    .and_then(|x| x.as_str())
+                {
+                    if !url.is_empty() {
+                        return Some(url.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_album_art(
+    app: Arc<App>,
+    song: String,
+    artist: String,
+    id: u64,
+) {
+    let Some(url) = lookup_art(&app.http, &song, &artist).await else {
+        return;
+    };
+    {
+        let mut st = app.state.lock().unwrap();
+        if st.fetch_id != id {
+            return;
+        }
+        if let Some(spotify) = st.spotify.as_mut() {
+            spotify.album_art_url = Some(url);
+            st.last_sent = None;
+            st.last_sent_index = usize::MAX;
+        }
+    }
+    sync_tick(&app).await;
+}
+
+enum TrackAction {
+    Same,
+    New { id: u64, need_art: bool },
+}
+
+async fn handle_track(app: Arc<App>, snapshot: Option<media::TrackSnapshot>) {
+    let snapshot = match snapshot {
+        Some(s) if s.playing && !s.title.trim().is_empty() => s,
         _ => {
-            let had_spotify = {
+            let had = {
                 let mut st = app.state.lock().unwrap();
                 let had = st.spotify.is_some();
                 if had {
                     log("[spotify] stopped");
+                    tray::update_tip("Idle");
                 }
-                tray::update_tip("Idle");
                 st.last_spotify_key = None;
                 st.spotify = None;
                 st.lyrics.clear();
@@ -380,229 +508,118 @@ async fn handle_spotify(app: Arc<App>, incoming: Option<Spotify>) {
                 st.last_sent_index = usize::MAX;
                 st.fetching = false;
                 st.fetch_id += 1;
-                st.awaiting_native = false;
-                st.own_details = None;
-                st.own_state = None;
-                st.own_third = None;
                 had
             };
-            let _ = had_spotify;
-            let _ = app.rpc_tx.send(Value::Null);
-            *app.latest_activity.lock().unwrap() = Value::Null;
+            if had {
+                let _ = app.rpc_tx.send(Value::Null);
+                *app.latest_activity.lock().unwrap() = Value::Null;
+            }
             return;
         }
     };
 
-    let start = spotify.timestamps.as_ref().and_then(|t| t.start);
-    let key = format!("{}|{}|{:?}", spotify.song, spotify.artist, start);
-    let fetch_id = {
+    let now = now_ms();
+    let start = now - snapshot.position_ms.max(0);
+    let end = if snapshot.duration_ms > 0 {
+        Some(start + snapshot.duration_ms)
+    } else {
+        None
+    };
+    let timestamps = SpotifyTimestamps {
+        start: Some(start),
+        end,
+    };
+    let key = format!(
+        "{}|{}|{}",
+        snapshot.title.trim(),
+        snapshot.artist.trim(),
+        snapshot.album.trim()
+    );
+    let action = {
         let mut st = app.state.lock().unwrap();
         if st.last_spotify_key.as_deref() == Some(key.as_str()) {
-            if st.awaiting_native {
-                st.awaiting_native = false;
-                st.last_sent = None;
-                st.last_sent_index = usize::MAX;
-            } else {
-                return;
+            if let Some(spotify) = st.spotify.as_mut() {
+                let old_start = spotify.timestamps.as_ref().and_then(|t| t.start);
+                spotify.timestamps = Some(timestamps);
+                if let Some(old) = old_start {
+                    let predicted = now - old;
+                    if (predicted - snapshot.position_ms).abs() > 2000 {
+                        st.last_sent = None;
+                        st.last_sent_index = usize::MAX;
+                    }
+                }
             }
+            TrackAction::Same
         } else {
             st.last_spotify_key = Some(key);
-            log(&format!("[spotify] \"{}\" — {}", spotify.song, spotify.artist));
-            tray::update_tip(&format!("♪ {} — {}", spotify.song, spotify.artist));
-            st.spotify = Some(spotify.clone());
+            let old_art = st.spotify.take().and_then(|old| {
+                if old.song == snapshot.title && old.artist == snapshot.artist {
+                    old.album_art_url
+                } else {
+                    None
+                }
+            });
+            log(&format!(
+                "[spotify] \"{}\" — {}",
+                snapshot.title, snapshot.artist
+            ));
+            tray::update_tip(&format!("♪ {} — {}", snapshot.title, snapshot.artist));
+            let need_art = old_art.as_deref().map_or(true, |u| u.is_empty());
+            st.spotify = Some(Spotify {
+                song: snapshot.title.clone(),
+                artist: snapshot.artist.clone(),
+                album_art_url: old_art,
+                track_id: None,
+                timestamps: Some(timestamps),
+            });
             st.lyrics.clear();
             st.line_index = 0;
             st.last_sent = None;
             st.last_sent_index = usize::MAX;
             st.fetching = true;
             st.fetch_id += 1;
-            st.awaiting_native = false;
+            TrackAction::New {
+                id: st.fetch_id,
+                need_art,
+            }
         }
-        st.fetch_id
     };
-    sync_tick(&app).await;
-    if app.state.lock().unwrap().lyrics.is_empty() {
-        tokio::spawn(fetch_lyrics(
-            app.clone(),
-            spotify.song.clone(),
-            spotify.artist.clone(),
-            spotify.album.clone(),
-            fetch_id,
-        ));
-    }
-}
-
-fn parse_spotify(value: &Value) -> Option<Spotify> {
-    if value.is_null() {
-        return None;
-    }
-    serde_json::from_value::<Spotify>(value.clone()).ok()
-}
-
-fn has_native_spotify(data: &Value) -> Option<bool> {
-    let activities = data.get("activities")?.as_array()?;
-    Some(activities.iter().any(|activity| {
-        activity.get("id").and_then(|v| v.as_str()) == Some("spotify:1")
-            && activity.get("application_id").and_then(|v| v.as_str()) != Some(CLIENT_ID)
-    }))
-}
-
-fn is_own_echo(app: &Arc<App>, data: &Value) -> bool {
-    let st = app.state.lock().unwrap();
-    let song = data.get("song").and_then(|v| v.as_str());
-    let artist = data.get("artist").and_then(|v| v.as_str());
-    let album = data.get("album").and_then(|v| v.as_str());
-    let song_matches = song.is_some() && st.own_details.as_deref() == song;
-    let artist_matches = artist.is_some() && st.own_state.as_deref() == artist;
-    let album_matches = album.is_some() && st.own_third.as_deref() == album;
-    song_matches || artist_matches || album_matches
-}
-
-async fn handle_lanyard_event(app: &Arc<App>, event: &str, data: &Value) {
-    match event {
-        "INIT_STATE" | "PRESENCE_UPDATE" => match has_native_spotify(data) {
-            Some(true) => {
-                let sp = data.get("spotify").filter(|x| !x.is_null());
-                handle_spotify(app.clone(), sp.and_then(parse_spotify)).await;
-            }
-            Some(false) => {
-                let empty = data.get("spotify").map_or(true, |x| x.is_null());
-                if empty {
-                    handle_spotify(app.clone(), None).await;
-                } else {
-                    let should_clear = {
-                        let mut st = app.state.lock().unwrap();
-                        if st.spotify.is_none() && !st.awaiting_native {
-                            st.awaiting_native = true;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if should_clear {
-                        log("[spotify] clearing leftover activity");
-                        let _ = app.rpc_tx.send(Value::Null);
-                        *app.latest_activity.lock().unwrap() = Value::Null;
-                    }
-                }
-            }
-            None => {}
-        },
-        "SPOTIFY_UPDATE" => {
-            if let Some(sp) = data.get("spotify") {
-                if !sp.is_null() && !is_own_echo(app, sp) {
-                    handle_spotify(app.clone(), parse_spotify(sp)).await;
-                } else if sp.is_null() {
-                    handle_spotify(app.clone(), None).await;
-                }
-            } else if data.is_object() && data.get("song").is_some() {
-                if !is_own_echo(app, data) {
-                    handle_spotify(app.clone(), parse_spotify(data)).await;
-                }
-            } else {
-                handle_spotify(app.clone(), None).await;
+    match action {
+        TrackAction::Same => {}
+        TrackAction::New { id, need_art } => {
+            sync_tick(&app).await;
+            let song = snapshot.title.clone();
+            let artist = snapshot.artist.clone();
+            let album = snapshot.album.clone();
+            tokio::spawn(fetch_lyrics(
+                app.clone(),
+                song.clone(),
+                artist.clone(),
+                album,
+                id,
+            ));
+            if need_art {
+                tokio::spawn(fetch_album_art(app.clone(), song, artist, id));
             }
         }
-        _ => {}
-    }
-}
-
-async fn lanyard_task(app: Arc<App>, user_id: String) {
-    loop {
-        if let Ok((ws, _)) = tokio_tungstenite::connect_async(LANYARD_URL).await {
-            let (mut write, mut read) = ws.split();
-            let mut heartbeat_ms: u64 = 30000;
-            let mut got_hello = false;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            while !got_hello {
-                match tokio::time::timeout_at(deadline, read.next()).await {
-                    Ok(Some(Ok(Message::Text(text)))) => {
-                        if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                            if v.get("op").and_then(|o| o.as_u64()) == Some(1) {
-                                heartbeat_ms = v
-                                    .pointer("/d/heartbeat_interval")
-                                    .and_then(|x| x.as_u64())
-                                    .unwrap_or(30000)
-                                    .clamp(5000, 120000);
-                                got_hello = true;
-                            }
-                        }
-                    }
-                    Ok(Some(Ok(Message::Ping(payload)))) => {
-                        let _ = write.send(Message::Pong(payload)).await;
-                    }
-                    Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Err(_) => break,
-                    Ok(Some(Err(_))) => break,
-                    Ok(Some(Ok(_))) => {}
-                }
-            }
-            if !got_hello {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                continue;
-            }
-            let subscribe = json!({ "op": 2, "d": { "subscribe_to_id": user_id } });
-            if write
-                .send(Message::Text(subscribe.to_string().into()))
-                .await
-                .is_err()
-            {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                continue;
-            }
-            log("[lanyard] connected");
-            let mut heartbeat = tokio::time::interval(Duration::from_millis(heartbeat_ms));
-            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            heartbeat.tick().await;
-            loop {
-                tokio::select! {
-                    _ = heartbeat.tick() => {
-                        if write
-                            .send(Message::Text(json!({ "op": 3 }).to_string().into()))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    msg = read.next() => {
-                        match msg {
-                            Some(Ok(Message::Text(text))) => {
-                                let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                                    continue;
-                                };
-                                if v.get("op").and_then(|o| o.as_u64()) != Some(0) {
-                                    continue;
-                                }
-                                let event = v.get("t").and_then(|t| t.as_str()).unwrap_or("");
-                                let data = v.get("d").unwrap_or(&Value::Null);
-                                handle_lanyard_event(&app, event, data).await;
-                            }
-                            Some(Ok(Message::Ping(payload))) => {
-                                let _ = write.send(Message::Pong(payload)).await;
-                            }
-                            Some(Ok(Message::Close(_))) | None => break,
-                            Some(Ok(_)) => {}
-                            Some(Err(_)) => break,
-                        }
-                    }
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }
 
 #[tokio::main]
 async fn main() {
     let app_dir = find_app_dir();
-    let user_id = match fs::read_to_string(app_dir.join("id")) {
-        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
-        _ => {
-            log("Missing Discord user ID in file 'id'");
-            return;
+    let cache_path = lyrics_cache_path();
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let legacy_cache = app_dir.join("lyrics-cache.json");
+    if !cache_path.exists() && legacy_cache.is_file() {
+        if fs::rename(&legacy_cache, &cache_path).is_err() {
+            if fs::copy(&legacy_cache, &cache_path).is_ok() {
+                let _ = fs::remove_file(&legacy_cache);
+            }
         }
-    };
-    let cache_path = app_dir.join("lyrics-cache.json");
+    }
     let lyric_cache = load_cache(&cache_path);
     let http = reqwest::Client::builder()
         .user_agent(format!("spotify-lyrics-rpc/{}", env!("CARGO_PKG_VERSION")))
@@ -610,7 +627,9 @@ async fn main() {
         .expect("http client");
     let (rpc_tx, rpc_rx) = mpsc::unbounded_channel::<Value>();
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<tray::TrayEvent>();
+    let (media_tx, mut media_rx) = mpsc::unbounded_channel::<Option<media::TrackSnapshot>>();
     tray::init_tray(tray_tx);
+    media::spawn(media_tx);
     let latest_activity = Arc::new(Mutex::new(Value::Null));
     let app = Arc::new(App {
         state: Mutex::new(AppState {
@@ -622,25 +641,19 @@ async fn main() {
             fetch_id: 0,
             fetching: false,
             last_spotify_key: None,
-            awaiting_native: false,
-            own_details: None,
-            own_state: None,
-            own_third: None,
             lyric_cache,
             cache_path,
         }),
         rpc_tx,
         latest_activity: latest_activity.clone(),
         http,
-        user_id,
     });
     tokio::spawn(discord::run(
         CLIENT_ID.to_string(),
         rpc_rx,
         latest_activity,
     ));
-    tokio::spawn(lanyard_task(app.clone(), app.user_id.clone()));
-    tokio::spawn(updater::run(app_dir.clone(), app.http.clone()));
+    tokio::spawn(updater::run(app.http.clone()));
     log("[boot] ready");
 
     let mut interval = tokio::time::interval(Duration::from_millis(200));
@@ -649,6 +662,11 @@ async fn main() {
         tokio::select! {
             _ = interval.tick() => {
                 sync_tick(&app).await;
+            }
+            snapshot = media_rx.recv() => {
+                if let Some(snapshot) = snapshot {
+                    handle_track(app.clone(), snapshot).await;
+                }
             }
             event = tray_rx.recv() => {
                 if let Some(tray::TrayEvent::Exit) = event {

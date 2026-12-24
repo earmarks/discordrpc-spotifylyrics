@@ -2,20 +2,6 @@
 cd /d "%~dp0"
 setlocal enabledelayedexpansion
 
-:getid
-if exist "id" goto build
-echo.
-echo === First Time Setup ===
-set /p uid="Enter your Discord User ID: "
-if "!uid!"=="" (
-    echo User ID cannot be empty.
-    goto getid
-)
-echo !uid!> id
-echo.
-echo Setup complete!
-
-:build
 if exist "spotify-lyrics-rpc.exe" goto startapp
 if not exist "%USERPROFILE%\.cargo\bin\cargo.exe" goto checkcargo
 set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"

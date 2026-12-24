@@ -434,13 +434,114 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::TrayEvent;
+    use ksni::menu::StandardItem;
+    use ksni::{MenuItem, ToolTip, Tray, TrayMethods};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use tokio::sync::mpsc;
+
+    static TIP: OnceLock<Mutex<String>> = OnceLock::new();
+    static HANDLE: OnceLock<Arc<ksni::Handle<LinuxTray>>> = OnceLock::new();
+
+    fn current_tip() -> String {
+        TIP.get()
+            .and_then(|m| m.lock().ok().map(|v| v.clone()))
+            .unwrap_or_else(|| "Spotify Lyrics RPC".to_string())
+    }
+
+    struct LinuxTray {
+        tx: mpsc::UnboundedSender<TrayEvent>,
+    }
+
+    impl Tray for LinuxTray {
+        const MENU_ON_ACTIVATE: bool = true;
+
+        fn id(&self) -> String {
+            "spotify-lyrics-rpc".to_string()
+        }
+
+        fn title(&self) -> String {
+            "Spotify Lyrics RPC".to_string()
+        }
+
+        fn icon_name(&self) -> String {
+            "audio-x-generic".to_string()
+        }
+
+        fn tool_tip(&self) -> ToolTip {
+            ToolTip {
+                icon_name: "audio-x-generic".to_string(),
+                title: "Spotify Lyrics RPC".to_string(),
+                description: current_tip(),
+                ..Default::default()
+            }
+        }
+
+        fn menu(&self) -> Vec<MenuItem<Self>> {
+            let status = StandardItem {
+                label: current_tip().replace('\n', " — "),
+                enabled: false,
+                ..Default::default()
+            };
+            let exit = StandardItem {
+                label: "Exit".to_string(),
+                icon_name: "application-exit".to_string(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.tx.send(TrayEvent::Exit);
+                }),
+                ..Default::default()
+            };
+            vec![status.into(), MenuItem::Separator, exit.into()]
+        }
+    }
+
+    pub fn init(tx: mpsc::UnboundedSender<TrayEvent>) {
+        let _ = TIP.set(Mutex::new("Spotify Lyrics RPC".to_string()));
+        tokio::spawn(async move {
+            let tray = LinuxTray { tx };
+            match tray.spawn().await {
+                Ok(handle) => {
+                    let _ = HANDLE.set(Arc::new(handle));
+                }
+                Err(err) => {
+                    println!("[tray] failed to start: {}", err);
+                }
+            }
+        });
+    }
+
+    pub fn update_tip(text: &str) {
+        if let Some(m) = TIP.get() {
+            if let Ok(mut t) = m.lock() {
+                *t = text.chars().take(200).collect();
+            }
+        }
+        if let Some(handle) = HANDLE.get() {
+            let handle = handle.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = handle.update(|_| {}).await;
+                });
+            }
+        }
+    }
+
+    pub fn shutdown() {
+        if let Some(handle) = HANDLE.get() {
+            let _ = handle.shutdown();
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     use super::TrayEvent;
     use tokio::sync::mpsc;
 
     pub fn init(_tx: mpsc::UnboundedSender<TrayEvent>) {
-        println!("[tray] tray icon is only available on Windows");
+        println!("[tray] tray icon is only available on Windows and Linux");
     }
 
     pub fn update_tip(_text: &str) {}

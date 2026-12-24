@@ -5,7 +5,6 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const API: &str = "https://api.github.com/repos/earmarks/discordrpc-spotifylyrics";
-const RAW: &str = "https://raw.githubusercontent.com/earmarks/discordrpc-spotifylyrics";
 const STATE_FILE: &str = ".discordrpc-spotifylyrics-update.json";
 
 fn state_path() -> PathBuf {
@@ -16,108 +15,104 @@ fn state_path() -> PathBuf {
     home.join(STATE_FILE)
 }
 
-fn read_state() -> Option<String> {
+fn read_state_tag() -> Option<String> {
     let text = fs::read_to_string(state_path()).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
-    v.get("commit")?.as_str().map(|s| s.to_string())
+    v.get("tag")?.as_str().map(|s| s.to_string())
 }
 
-fn write_state(commit: &str) {
-    let _ = fs::write(state_path(), json!({ "commit": commit }).to_string());
+fn write_state_tag(tag: &str) {
+    let _ = fs::write(state_path(), json!({ "tag": tag }).to_string());
 }
 
-fn url_encode_path(path: &str) -> String {
-    let mut out = String::new();
-    for byte in path.bytes() {
-        let ch = byte as char;
-        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~' | '/') {
-            out.push(ch);
-        } else {
-            out.push_str(&format!("%{:02X}", byte));
+fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
+    let clean = text.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts
+        .next()
+        .map(|p| p.parse::<u64>().ok())
+        .unwrap_or(Some(0))?;
+    let patch = parts
+        .next()
+        .map(|p| p.parse::<u64>().ok())
+        .unwrap_or(Some(0))?;
+    Some((major, minor, patch))
+}
+
+fn platform_asset_score(name: &str) -> i32 {
+    let lower = name.to_lowercase();
+    let is_archive = lower.ends_with(".zip")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".7z")
+        || lower.ends_with(".deb")
+        || lower.ends_with(".rpm")
+        || lower.ends_with(".dmg");
+    if is_archive {
+        return -1;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if !lower.ends_with(".exe") {
+            return -1;
         }
-    }
-    out
-}
-
-async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
-    let res = client
-        .get(url)
-        .timeout(Duration::from_secs(20))
-        .header("User-Agent", "discordrpc-spotifylyrics-updater")
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !res.status().is_success() {
-        return Err(format!("HTTP {}", res.status()));
-    }
-    Ok(res.bytes().await.map_err(|e| e.to_string())?.to_vec())
-}
-
-async fn latest_commit(client: &reqwest::Client) -> Result<String, String> {
-    let url = format!("{}/commits/main", API);
-    let res = client
-        .get(&url)
-        .timeout(Duration::from_secs(15))
-        .header("User-Agent", "discordrpc-spotifylyrics-updater")
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !res.status().is_success() {
-        return Err(format!("HTTP {}", res.status()));
-    }
-    let data: Value = res.json().await.map_err(|e| e.to_string())?;
-    data.get("sha")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| "missing commit sha".to_string())
-}
-
-fn find_cargo() -> Option<PathBuf> {
-    let exe = if cfg!(windows) { "cargo.exe" } else { "cargo" };
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join(exe);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+        let mut score = 1;
+        if lower.contains("windows") || lower.contains("win") {
+            score += 4;
         }
+        if lower.contains("x86_64") || lower.contains("x64") || lower.contains("amd64") {
+            score += 3;
+        }
+        if lower.contains("spotify-lyrics-rpc") || lower.contains("spotify") {
+            score += 2;
+        }
+        score
     }
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)?;
-    let candidate = home.join(".cargo").join("bin").join(exe);
-    candidate.is_file().then_some(candidate)
+    #[cfg(target_os = "linux")]
+    {
+        if lower.ends_with(".exe") || lower.ends_with(".appimage") {
+            return -1;
+        }
+        let mut score = 0;
+        if lower.contains("linux") {
+            score += 4;
+        }
+        if lower.contains("x86_64") || lower.contains("amd64") || lower.contains("64") {
+            score += 3;
+        }
+        if lower.contains("spotify-lyrics-rpc") || lower.contains("spotify") {
+            score += 2;
+        }
+        score
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if lower.ends_with(".exe") {
+            return -1;
+        }
+        let mut score = 0;
+        if lower.contains("macos") || lower.contains("darwin") || lower.contains("osx") {
+            score += 4;
+        }
+        if lower.contains("arm64") || lower.contains("x86_64") || lower.contains("amd64") {
+            score += 3;
+        }
+        if lower.contains("spotify-lyrics-rpc") || lower.contains("spotify") {
+            score += 2;
+        }
+        score
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        let _ = lower;
+        -1
+    }
 }
 
-fn augmented_path() -> Option<std::ffi::OsString> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        let cargo_bin = PathBuf::from(&home).join(".cargo").join("bin");
-        if cargo_bin.is_dir() {
-            dirs.push(cargo_bin);
-        }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let packages = PathBuf::from(local)
-                .join("Microsoft")
-                .join("WinGet")
-                .join("Packages");
-            if let Ok(entries) = fs::read_dir(packages) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if name.starts_with("BrechtSanders.WinLibs") {
-                        let bin = entry.path().join("mingw64").join("bin");
-                        if bin.is_dir() {
-                            dirs.push(bin);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    std::env::join_paths(dirs).ok()
+fn compact_version(v: (u64, u64, u64)) -> String {
+    format!("{}.{}.{}", v.0, v.1, v.2)
 }
 
 fn spawn_detached(path: &Path, dir: &Path) {
@@ -135,87 +130,11 @@ fn spawn_detached(path: &Path, dir: &Path) {
     let _ = cmd.spawn();
 }
 
-fn rebuild_and_restart(app_dir: &Path) {
-    let Some(cargo) = find_cargo() else {
-        crate::log("[update] cargo not found, cannot rebuild");
-        return;
-    };
-    crate::log("[update] rebuilding release binary...");
-    let mut cmd = Command::new(cargo);
-    cmd.arg("build")
-        .arg("--release")
-        .current_dir(app_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(path) = augmented_path() {
-        cmd.env("PATH", path);
-    }
-    match cmd.status() {
-        Ok(status) if status.success() => {
-            crate::log("[update] rebuild finished");
-        }
-        Ok(status) => {
-            crate::log(&format!("[update] cargo build failed: {}", status));
-            return;
-        }
-        Err(err) => {
-            crate::log(&format!("[update] cargo build failed: {}", err));
-            return;
-        }
-    }
-
-    let built = app_dir
-        .join("target")
-        .join("release")
-        .join(if cfg!(windows) {
-            "spotify-lyrics-rpc.exe"
-        } else {
-            "spotify-lyrics-rpc"
-        });
-    if !built.is_file() {
-        crate::log("[update] built binary not found");
-        return;
-    }
-    let root = app_dir.join(if cfg!(windows) {
-        "spotify-lyrics-rpc.exe"
-    } else {
-        "spotify-lyrics-rpc"
-    });
-    let current = std::env::current_exe().ok();
-    if current.as_deref() == Some(root.as_path()) {
-        let backup = app_dir.join(if cfg!(windows) {
-            "spotify-lyrics-rpc.old.exe"
-        } else {
-            "spotify-lyrics-rpc.old"
-        });
-        let _ = fs::remove_file(&backup);
-        if fs::rename(&root, &backup).is_ok() {
-            if fs::copy(&built, &root).is_ok() {
-                let _ = fs::remove_file(&backup);
-                spawn_detached(&root, app_dir);
-                std::process::exit(0);
-            } else {
-                let _ = fs::rename(&backup, &root);
-            }
-        }
-    }
-    if current.as_deref() != Some(built.as_path()) {
-        spawn_detached(&built, app_dir);
-        std::process::exit(0);
-    }
-}
-
-async fn check(app_dir: &Path, client: &reqwest::Client) -> Result<bool, String> {
-    let latest = latest_commit(client).await?;
-    if read_state().as_deref() == Some(latest.as_str()) {
-        return Ok(false);
-    }
-    crate::log(&format!("[update] checking {}", &latest[..latest.len().min(7)]));
-    let tree_url = format!("{}/git/trees/{}?recursive=1", API, latest);
+async fn find_release(client: &reqwest::Client) -> Result<Option<((u64, u64, u64), String, Value)>, String> {
+    let url = format!("{}/releases?per_page=100", API);
     let res = client
-        .get(&tree_url)
-        .timeout(Duration::from_secs(20))
+        .get(&url)
+        .timeout(Duration::from_secs(15))
         .header("User-Agent", "discordrpc-spotifylyrics-updater")
         .header("Accept", "application/vnd.github+json")
         .send()
@@ -224,81 +143,137 @@ async fn check(app_dir: &Path, client: &reqwest::Client) -> Result<bool, String>
     if !res.status().is_success() {
         return Err(format!("HTTP {}", res.status()));
     }
-    let tree: Value = res.json().await.map_err(|e| e.to_string())?;
-    let entries: Vec<(String, String)> = tree
-        .get("tree")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter(|e| e.get("type").and_then(|t| t.as_str()) == Some("blob"))
-                .filter_map(|e| {
-                    Some((
-                        e.get("path")?.as_str()?.to_string(),
-                        e.get("url")?.as_str()?.to_string(),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let is_rust_repo = entries.iter().any(|(p, _)| p == "Cargo.toml")
-        && entries.iter().any(|(p, _)| p == "src/main.rs");
-    if !is_rust_repo {
-        crate::log("[update] remote is not a Rust build, skipping");
-        return Ok(false);
-    }
-
-    let mut downloads: Vec<(String, Vec<u8>)> = Vec::new();
-    for (path, _) in entries {
-        if path == "id" || path == "lyrics-cache.json" {
+    let releases: Vec<Value> = res.json().await.map_err(|e| e.to_string())?;
+    let mut best: Option<((u64, u64, u64), String, Value)> = None;
+    for release in releases {
+        if release.get("draft").and_then(|v| v.as_bool()) == Some(true) {
             continue;
         }
-        let url = format!("{}/{}/{}", RAW, latest, url_encode_path(&path));
-        let data = fetch_bytes(client, &url).await?;
-        downloads.push((path, data));
-    }
-
-    let mut changed = Vec::new();
-    let mut source_changed = false;
-    for (path, data) in downloads {
-        let target = app_dir.join(&path);
-        if !target.starts_with(app_dir) {
+        let Some(tag) = release.get("tag_name").and_then(|v| v.as_str()) else {
             continue;
-        }
-        let existing = fs::read(&target).ok();
-        if existing.as_deref() == Some(data.as_slice()) {
+        };
+        let Some(version) = parse_version(tag) else {
             continue;
-        }
-        if let Some(parent) = target.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if fs::write(&target, &data).is_err() {
-            continue;
-        }
-        if path == "Cargo.toml"
-            || path == "Cargo.lock"
-            || path.starts_with("src/")
-            || path == "build.rs"
+        };
+        if best
+            .as_ref()
+            .map_or(true, |(current, _, _)| version > *current)
         {
-            source_changed = true;
+            best = Some((version, tag.to_string(), release));
         }
-        changed.push(path);
     }
-    write_state(&latest);
-    if changed.is_empty() {
-        crate::log("[update] already current");
+    Ok(best)
+}
+
+fn install_release(tag: &str, bytes: &[u8]) -> Result<(), String> {
+    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = current
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let file_name = current
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("spotify-lyrics-rpc");
+    let new_path = current.with_file_name(format!("{}.new", file_name));
+    let old_path = current.with_file_name(format!("{}.old", file_name));
+    fs::write(&new_path, bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(&current) {
+            let mode = meta.permissions().mode();
+            let _ = fs::set_permissions(&new_path, fs::Permissions::from_mode(mode));
+        }
+    }
+    let _ = fs::remove_file(&old_path);
+    if let Err(e) = fs::rename(&current, &old_path) {
+        let _ = fs::remove_file(&new_path);
+        return Err(format!("could not move old binary: {}", e));
+    }
+    if let Err(e) = fs::rename(&new_path, &current) {
+        let _ = fs::rename(&old_path, &current);
+        let _ = fs::remove_file(&new_path);
+        return Err(format!("could not install new binary: {}", e));
+    }
+    let _ = fs::remove_file(&old_path);
+    write_state_tag(tag);
+    spawn_detached(&current, &dir);
+    std::process::exit(0);
+}
+
+async fn check(client: &reqwest::Client) -> Result<bool, String> {
+    let Some((remote_version, tag, release)) = find_release(client).await? else {
+        crate::log("[update] no versioned GitHub releases found yet");
+        return Ok(false);
+    };
+    let current_version = parse_version(env!("CARGO_PKG_VERSION"))
+        .unwrap_or((0, 0, 0));
+    let state_version = read_state_tag()
+        .and_then(|t| parse_version(&t))
+        .unwrap_or((0, 0, 0));
+    let installed_version = current_version.max(state_version);
+    if remote_version <= installed_version {
         return Ok(false);
     }
-    crate::log(&format!("[update] updated: {}", changed.join(", ")));
-    if source_changed {
-        rebuild_and_restart(app_dir);
+    crate::log(&format!(
+        "[update] found {} (current {})",
+        tag,
+        compact_version(installed_version)
+    ));
+    let assets = release
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut candidates: Vec<(i32, String, String)> = Vec::new();
+    for asset in assets {
+        let name = asset
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let url = asset
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() || url.is_empty() {
+            continue;
+        }
+        let score = platform_asset_score(&name);
+        if score >= 0 {
+            candidates.push((score, name, url));
+        }
     }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let Some((_, asset_name, url)) = candidates.into_iter().next() else {
+        crate::log(&format!(
+            "[update] no matching release asset for this platform in {}",
+            tag
+        ));
+        return Ok(false);
+    };
+    crate::log(&format!("[update] downloading {}", asset_name));
+    let res = client
+        .get(&url)
+        .timeout(Duration::from_secs(120))
+        .header("User-Agent", "discordrpc-spotifylyrics-updater")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("asset download HTTP {}", res.status()));
+    }
+    let bytes = res.bytes().await.map_err(|e| e.to_string())?;
+    install_release(&tag, &bytes)?;
     Ok(true)
 }
 
-pub async fn run(app_dir: PathBuf, client: reqwest::Client) {
+pub async fn run(client: reqwest::Client) {
     tokio::time::sleep(Duration::from_secs(2)).await;
     loop {
-        if let Err(err) = check(&app_dir, &client).await {
+        if let Err(err) = check(&client).await {
             crate::log(&format!("[update] check failed: {}", err));
         }
         tokio::time::sleep(Duration::from_secs(3600)).await;

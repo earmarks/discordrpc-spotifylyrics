@@ -1,7 +1,9 @@
 target/
 *.exe
-*.old.exe
-id
+*.exe.old
+*.exe.new
+*.old
+*.new
 lyrics-cache.json
 __pycache__/
 *.log
