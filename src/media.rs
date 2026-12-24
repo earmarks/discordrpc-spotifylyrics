@@ -6,6 +6,7 @@ pub struct TrackSnapshot {
     pub title: String,
     pub artist: String,
     pub album: String,
+    pub art_url: String,
     pub playing: bool,
     pub position_ms: i64,
     pub duration_ms: i64,
@@ -90,7 +91,7 @@ mod imp {
         };
         let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
         if title.trim().is_empty() {
-            return MediaPoll::Idle;
+            return MediaPoll::Unknown;
         }
         let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
         let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
@@ -132,6 +133,7 @@ mod imp {
             title,
             artist,
             album,
+            art_url: String::new(),
             playing,
             position_ms,
             duration_ms,
@@ -218,6 +220,10 @@ mod imp {
         if title.trim().is_empty() {
             return Ok(None);
         }
+        let art_url = metadata
+            .get("mpris:artUrl")
+            .and_then(as_text)
+            .unwrap_or_default();
         let artist = metadata
             .get("xesam:artist")
             .and_then(as_string_list)
@@ -244,6 +250,7 @@ mod imp {
             title,
             artist,
             album,
+            art_url,
             playing: status == "Playing",
             position_ms,
             duration_ms,
@@ -272,7 +279,7 @@ mod imp {
         for name in players {
             match query_player(conn, &name).await {
                 Ok(Some(snapshot)) => return MediaPoll::Track(snapshot),
-                Ok(None) => return MediaPoll::Idle,
+                Ok(None) => return MediaPoll::Unknown,
                 Err(_) => return MediaPoll::Unknown,
             }
         }

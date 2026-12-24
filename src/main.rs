@@ -45,6 +45,7 @@ struct AppState {
     paused: bool,
     paused_position_ms: i64,
     presence_active: bool,
+    idle_since: i64,
     last_spotify_key: Option<String>,
     lyric_cache: HashMap<String, Option<String>>,
     lyric_cache_order: VecDeque<String>,
@@ -733,30 +734,49 @@ async fn load_track(
     album: String,
     id: u64,
 ) {
-    let url = lookup_art(&app.http, &song, &artist, &album).await;
-    {
-        let mut st = app.state.lock().unwrap();
-        if st.fetch_id != id {
-            return;
+    let need_art = {
+        let st = app.state.lock().unwrap();
+        st.fetch_id == id
+            && st
+                .spotify
+                .as_ref()
+                .map_or(false, |s| s.album_art_url.is_none())
+    };
+    let art_fut = {
+        let client = app.http.clone();
+        let song = song.clone();
+        let artist = artist.clone();
+        let album = album.clone();
+        async move {
+            if need_art {
+                lookup_art(&client, &song, &artist, &album).await
+            } else {
+                None
+            }
         }
-        if let Some(spotify) = st.spotify.as_mut() {
-            if url.is_some() {
-                spotify.album_art_url = url;
+    };
+    let (art_url, _) = tokio::join!(
+        art_fut,
+        fetch_lyrics(app.clone(), song, artist, album, id)
+    );
+    if let Some(url) = art_url {
+        let applied = {
+            let mut st = app.state.lock().unwrap();
+            if st.fetch_id != id {
+                false
+            } else if let Some(spotify) = st.spotify.as_mut() {
+                spotify.album_art_url = Some(url);
                 st.last_sent = None;
                 st.last_sent_index = usize::MAX;
+                true
+            } else {
+                false
             }
-        } else {
-            return;
+        };
+        if applied {
+            sync_tick(&app).await;
         }
     }
-    sync_tick(&app).await;
-    {
-        let st = app.state.lock().unwrap();
-        if st.fetch_id != id {
-            return;
-        }
-    }
-    fetch_lyrics(app, song, artist, album, id).await;
     trim_memory();
 }
 
@@ -788,14 +808,23 @@ async fn handle_track(app: Arc<App>, poll: media::MediaPoll) {
         media::MediaPoll::Track(s) if !s.title.trim().is_empty() => s,
         media::MediaPoll::Unknown => return,
         _ => {
+            let now = now_ms();
             let had = {
                 let mut st = app.state.lock().unwrap();
+                if st.idle_since == 0 {
+                    st.idle_since = now;
+                    return;
+                }
+                if now - st.idle_since < 2500 {
+                    return;
+                }
                 let had = st.spotify.is_some() || st.presence_active;
                 if had {
                     log("[spotify] stopped");
                     tray::update_tip("Idle");
                 }
                 clear_track_state(&mut st);
+                st.idle_since = now;
                 had
             };
             if had {
@@ -816,6 +845,7 @@ async fn handle_track(app: Arc<App>, poll: media::MediaPoll) {
     );
     let (action, retry_id) = {
         let mut st = app.state.lock().unwrap();
+        st.idle_since = 0;
         let mut retry_id: Option<u64> = None;
         let same_track = st.last_spotify_key.as_deref() == Some(key.as_str())
             && st.spotify.is_some();
@@ -935,7 +965,11 @@ async fn handle_track(app: Arc<App>, poll: media::MediaPoll) {
                 song: snapshot.title.clone(),
                 artist: snapshot.artist.clone(),
                 album: snapshot.album.clone(),
-                album_art_url: None,
+                album_art_url: if snapshot.art_url.trim().is_empty() {
+                    None
+                } else {
+                    Some(snapshot.art_url.clone())
+                },
                 timestamps: Some(anchor_timestamps(now, reported_pos_ms, duration_ms)),
             });
             st.lyrics.clear();
@@ -959,6 +993,7 @@ async fn handle_track(app: Arc<App>, poll: media::MediaPoll) {
             sync_tick(&app).await;
         }
         TrackAction::New { id } => {
+            sync_tick(&app).await;
             let song = snapshot.title.clone();
             let artist = snapshot.artist.clone();
             let album = snapshot.album.clone();
@@ -1027,6 +1062,7 @@ async fn main() {
             paused: false,
             paused_position_ms: 0,
             presence_active: false,
+            idle_since: 0,
             last_spotify_key: None,
             lyric_cache,
             lyric_cache_order,

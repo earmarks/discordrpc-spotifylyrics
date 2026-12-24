@@ -53,18 +53,17 @@ pub async fn fetch_synced(
     artist: &str,
     album: &str,
 ) -> FetchOutcome {
-    let mut saw_error = false;
-    for host in ["https://lrclib.schuh.wtf", "https://lrclib.net"] {
-        match fetch_from(client, host, song, artist, album).await {
-            FetchOutcome::Synced(lrc) => return FetchOutcome::Synced(lrc),
-            FetchOutcome::NoLyrics => {}
-            FetchOutcome::Error(_) => saw_error = true,
+    let (primary, fallback) = tokio::join!(
+        fetch_from(client, "https://lrclib.schuh.wtf", song, artist, album),
+        fetch_from(client, "https://lrclib.net", song, artist, album)
+    );
+    match (primary, fallback) {
+        (FetchOutcome::Synced(lrc), _) => FetchOutcome::Synced(lrc),
+        (_, FetchOutcome::Synced(lrc)) => FetchOutcome::Synced(lrc),
+        (FetchOutcome::Error(_), _) | (_, FetchOutcome::Error(_)) => {
+            FetchOutcome::Error("lyrics unavailable".to_string())
         }
-    }
-    if saw_error {
-        FetchOutcome::Error("lyrics unavailable".to_string())
-    } else {
-        FetchOutcome::NoLyrics
+        _ => FetchOutcome::NoLyrics,
     }
 }
 
