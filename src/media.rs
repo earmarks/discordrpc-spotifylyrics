@@ -246,7 +246,7 @@ pub fn spawn(tx: mpsc::UnboundedSender<Option<TrackSnapshot>>) {
         if tx.send(snapshot).is_err() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(200));
     });
 }
 
@@ -265,7 +265,7 @@ pub fn spawn(tx: mpsc::UnboundedSender<Option<TrackSnapshot>>) {
             if tx.send(snapshot).is_err() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     });
 }

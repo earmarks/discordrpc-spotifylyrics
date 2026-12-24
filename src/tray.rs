@@ -49,6 +49,7 @@ mod platform {
     const NIF_TIP: u32 = 0x0004;
     const MF_STRING: u32 = 0x0000;
     const MF_GRAYED: u32 = 0x0001;
+    const MF_CHECKED: u32 = 0x0008;
     const MF_SEPARATOR: u32 = 0x0800;
     const TPM_RIGHTBUTTON: u32 = 0x0002;
     const TPM_NONOTIFY: u32 = 0x0080;
@@ -59,7 +60,10 @@ mod platform {
     const SM_CYSMICON: i32 = 50;
     const IDI_APPLICATION: usize = 32512;
     const ID_EXIT: usize = 1;
+    const ID_AUTOSTART: usize = 2;
     const TRAY_UID: u32 = 1;
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const RUN_VALUE: &str = "SpotifyLyricsRpc";
 
     #[repr(C)]
     struct GUID {
@@ -220,7 +224,7 @@ mod platform {
         }
     }
 
-    fn add_icon(hwnd: HWND) {
+    fn add_icon(hwnd: HWND) -> bool {
         unsafe {
             let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
             nid.cb_size = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -230,7 +234,38 @@ mod platform {
             nid.callback_message = WM_TRAY_CALLBACK;
             nid.icon = TRAY_ICON.load(Ordering::Relaxed) as HICON;
             set_tip_text(&mut nid.tip, &current_tip());
-            Shell_NotifyIconW(NIM_ADD, &nid);
+            Shell_NotifyIconW(NIM_ADD, &nid) != 0
+        }
+    }
+
+    fn reg_command(args: &[&str]) -> bool {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        std::process::Command::new("reg")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn autostart_enabled() -> bool {
+        reg_command(&["query", RUN_KEY, "/v", RUN_VALUE])
+    }
+
+    fn set_autostart(enable: bool) {
+        if enable {
+            if let Ok(exe) = std::env::current_exe() {
+                let value = format!("\"{}\"", exe.display());
+                reg_command(&[
+                    "add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &value, "/f",
+                ]);
+            }
+        } else {
+            reg_command(&["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]);
         }
     }
 
@@ -262,6 +297,13 @@ mod platform {
                 status_w.as_ptr(),
             );
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+            let version_w = wide(&version);
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, version_w.as_ptr());
+            let autostart_flags = MF_STRING | if autostart_enabled() { MF_CHECKED } else { 0 };
+            let autostart_w = wide("Start with Windows");
+            AppendMenuW(menu, autostart_flags, ID_AUTOSTART, autostart_w.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             let exit_w = wide("Exit");
             AppendMenuW(menu, MF_STRING, ID_EXIT, exit_w.as_ptr());
             let mut pt = POINT { x: 0, y: 0 };
@@ -282,6 +324,8 @@ mod platform {
                 if let Some(tx) = EVENT_TX.get() {
                     let _ = tx.send(TrayEvent::Exit);
                 }
+            } else if cmd as usize == ID_AUTOSTART {
+                set_autostart(!autostart_enabled());
             }
         }
     }
@@ -394,7 +438,17 @@ mod platform {
             RegisterWindowMessageW(name.as_ptr())
         };
         TASKBAR_CREATED.store(created_msg, Ordering::Relaxed);
-        add_icon(hwnd);
+        if !add_icon(hwnd) {
+            let hwnd_addr = hwnd as isize;
+            std::thread::spawn(move || {
+                for _ in 0..120 {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if add_icon(hwnd_addr as HWND) {
+                        break;
+                    }
+                }
+            });
+        }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -485,6 +539,11 @@ mod platform {
                 enabled: false,
                 ..Default::default()
             };
+            let version = StandardItem {
+                label: format!("v{}", env!("CARGO_PKG_VERSION")),
+                enabled: false,
+                ..Default::default()
+            };
             let exit = StandardItem {
                 label: "Exit".to_string(),
                 icon_name: "application-exit".to_string(),
@@ -493,7 +552,13 @@ mod platform {
                 }),
                 ..Default::default()
             };
-            vec![status.into(), MenuItem::Separator, exit.into()]
+            vec![
+                status.into(),
+                MenuItem::Separator,
+                version.into(),
+                MenuItem::Separator,
+                exit.into(),
+            ]
         }
     }
 

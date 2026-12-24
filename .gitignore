@@ -7,3 +7,4 @@ target/
 lyrics-cache.json
 __pycache__/
 *.log
+GUIDELINESFORRELEASES.md

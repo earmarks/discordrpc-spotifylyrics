@@ -15,14 +15,60 @@ fn state_path() -> PathBuf {
     home.join(STATE_FILE)
 }
 
+fn read_state() -> Value {
+    fs::read_to_string(state_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| json!({}))
+}
+
+fn write_state(v: &Value) {
+    let _ = fs::write(state_path(), v.to_string());
+}
+
 fn read_state_tag() -> Option<String> {
-    let text = fs::read_to_string(state_path()).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    v.get("tag")?.as_str().map(|s| s.to_string())
+    read_state()
+        .get("tag")?
+        .as_str()
+        .map(|s| s.to_string())
 }
 
 fn write_state_tag(tag: &str) {
-    let _ = fs::write(state_path(), json!({ "tag": tag }).to_string());
+    let mut v = read_state();
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("tag".to_string(), json!(tag));
+    }
+    write_state(&v);
+}
+
+fn auto_update_enabled() -> bool {
+    read_state()
+        .get("auto_update")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn set_auto_update(enabled: bool) {
+    let mut v = read_state();
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("auto_update".to_string(), json!(enabled));
+    }
+    write_state(&v);
+}
+
+fn skipped_tag() -> Option<String> {
+    read_state()
+        .get("skipped_tag")?
+        .as_str()
+        .map(|s| s.to_string())
+}
+
+fn skip_tag(tag: &str) {
+    let mut v = read_state();
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("skipped_tag".to_string(), json!(tag));
+    }
+    write_state(&v);
 }
 
 fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
@@ -117,7 +163,8 @@ fn compact_version(v: (u64, u64, u64)) -> String {
 
 fn spawn_detached(path: &Path, dir: &Path) {
     let mut cmd = Command::new(path);
-    cmd.current_dir(dir)
+    cmd.arg("--wait-instance")
+        .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -202,6 +249,103 @@ fn install_release(tag: &str, bytes: &[u8]) -> Result<(), String> {
     std::process::exit(0);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateChoice {
+    UpdateNow,
+    AutoUpdate,
+    Skip,
+    Later,
+}
+
+#[cfg(windows)]
+fn prompt_update(tag: &str, current: &str) -> UpdateChoice {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Controls::{
+        TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TD_WARNING_ICON,
+        TDF_ALLOW_DIALOG_CANCELLATION,
+    };
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let title = wide("Spotify Lyrics RPC Update");
+    let main = wide(&format!("Update {} is available", tag));
+    let content = wide(&format!(
+        "You are currently running v{}.\n\nDo you want to update now?\n\nChoosing \"Don't ask again\" enables automatic updates and installs this update without prompting you in the future.",
+        current
+    ));
+    let update_text = wide("Update now");
+    let not_now_text = wide("Not now");
+    let never_text = wide("Don't ask again");
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: 100,
+            pszButtonText: PCWSTR(update_text.as_ptr()),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: 101,
+            pszButtonText: PCWSTR(not_now_text.as_ptr()),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: 102,
+            pszButtonText: PCWSTR(never_text.as_ptr()),
+        },
+    ];
+    let mut cfg = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: PCWSTR(title.as_ptr()),
+        pszMainInstruction: PCWSTR(main.as_ptr()),
+        pszContent: PCWSTR(content.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: 100,
+        ..Default::default()
+    };
+    cfg.Anonymous1.pszMainIcon = TD_WARNING_ICON;
+    let mut button = 0i32;
+    match unsafe {
+        TaskDialogIndirect(&cfg, Some(&mut button as *mut i32), None, None)
+    } {
+        Ok(()) => match button {
+            100 => UpdateChoice::UpdateNow,
+            102 => UpdateChoice::AutoUpdate,
+            _ => UpdateChoice::Skip,
+        },
+        Err(_) => UpdateChoice::Later,
+    }
+}
+
+#[cfg(not(windows))]
+fn prompt_update(tag: &str, current: &str) -> UpdateChoice {
+    use std::process::Command;
+    let text = format!(
+        "Update {} is available (you are on v{}).\n\nUpdate now?\n\n\"Don't ask again\" enables automatic updates and installs this update without prompting in the future.",
+        tag, current
+    );
+    if let Ok(status) = Command::new("zenity")
+        .args([
+            "--question",
+            "--title=Spotify Lyrics RPC Update",
+            &format!("--text={}", text),
+            "--ok-label=Update now",
+            "--cancel-label=Not now",
+            "--extra-button=Don't ask again",
+        ])
+        .status()
+    {
+        match status.code() {
+            Some(0) => UpdateChoice::UpdateNow,
+            Some(5) => UpdateChoice::AutoUpdate,
+            Some(1) => UpdateChoice::Skip,
+            _ => UpdateChoice::Later,
+        }
+    } else {
+        UpdateChoice::UpdateNow
+    }
+}
+
 async fn check(client: &reqwest::Client) -> Result<bool, String> {
     let Some((remote_version, tag, release)) = find_release(client).await? else {
         crate::log("[update] no versioned GitHub releases found yet");
@@ -221,6 +365,32 @@ async fn check(client: &reqwest::Client) -> Result<bool, String> {
         tag,
         compact_version(installed_version)
     ));
+    if !auto_update_enabled() {
+        if skipped_tag().as_deref() == Some(tag.as_str()) {
+            crate::log(&format!("[update] {} was postponed by user", tag));
+            return Ok(false);
+        }
+        let tag_for_prompt = tag.clone();
+        let current_for_prompt = compact_version(installed_version);
+        let choice = tokio::task::spawn_blocking(move || {
+            prompt_update(&tag_for_prompt, &current_for_prompt)
+        })
+        .await
+        .unwrap_or(UpdateChoice::Later);
+        match choice {
+            UpdateChoice::UpdateNow => {}
+            UpdateChoice::AutoUpdate => {
+                set_auto_update(true);
+                crate::log("[update] automatic updates enabled");
+            }
+            UpdateChoice::Skip => {
+                skip_tag(&tag);
+                crate::log("[update] postponed by user");
+                return Ok(false);
+            }
+            UpdateChoice::Later => return Ok(false),
+        }
+    }
     let assets = release
         .get("assets")
         .and_then(|v| v.as_array())
