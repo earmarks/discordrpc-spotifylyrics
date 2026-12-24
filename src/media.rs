@@ -228,7 +228,7 @@ mod imp {
             .map(|n| n.to_string())
             .filter(|n| {
                 let lower = n.to_lowercase();
-                lower.starts_with("org.mpris.MediaPlayer2.") && lower.contains("spotify")
+                lower.starts_with("org.mpris.mediaplayer2.") && lower.contains("spotify")
             })
             .filter(|n| !blocked(n))
             .collect();
