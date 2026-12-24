@@ -318,32 +318,89 @@ fn prompt_update(tag: &str, current: &str) -> UpdateChoice {
 }
 
 #[cfg(not(windows))]
-fn prompt_update(tag: &str, current: &str) -> UpdateChoice {
+fn run_dialog(binary: &str, args: &[&str]) -> Option<std::process::ExitStatus> {
     use std::process::Command;
+    Command::new(binary).args(args).status().ok()
+}
+
+#[cfg(not(windows))]
+fn dmenu_prompt(tool: &str, tag: &str, current: &str) -> Option<UpdateChoice> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let prompt = format!("Update {} (you are on v{})?", tag, current);
+    let mut child = Command::new(tool)
+        .args(["--dmenu", &format!("--prompt={}", prompt)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    {
+        let mut stdin = child.stdin.take()?;
+        stdin
+            .write_all(b"Update now\nNot now\nDon't ask again\n")
+            .ok()?;
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return Some(UpdateChoice::Skip);
+    }
+    let selected = String::from_utf8_lossy(&output.stdout);
+    Some(match selected.trim() {
+        "Update now" => UpdateChoice::UpdateNow,
+        "Don't ask again" => UpdateChoice::AutoUpdate,
+        _ => UpdateChoice::Skip,
+    })
+}
+
+#[cfg(not(windows))]
+fn prompt_update(tag: &str, current: &str) -> UpdateChoice {
     let text = format!(
         "Update {} is available (you are on v{}).\n\nUpdate now?\n\n\"Don't ask again\" enables automatic updates and installs this update without prompting in the future.",
         tag, current
     );
-    if let Ok(status) = Command::new("zenity")
-        .args([
+    let title = "Spotify Lyrics RPC Update";
+    if let Some(status) = run_dialog(
+        "zenity",
+        &[
             "--question",
-            "--title=Spotify Lyrics RPC Update",
+            &format!("--title={}", title),
             &format!("--text={}", text),
             "--ok-label=Update now",
             "--cancel-label=Not now",
             "--extra-button=Don't ask again",
-        ])
-        .status()
-    {
-        match status.code() {
+        ],
+    ) {
+        return match status.code() {
             Some(0) => UpdateChoice::UpdateNow,
             Some(5) => UpdateChoice::AutoUpdate,
             Some(1) => UpdateChoice::Skip,
             _ => UpdateChoice::Later,
-        }
-    } else {
-        UpdateChoice::UpdateNow
+        };
     }
+    if let Some(status) = run_dialog(
+        "kdialog",
+        &[
+            "--title", title, "--yesno", &text, "--yes-label", "Update now", "--no-label",
+            "Not now",
+        ],
+    ) {
+        return match status.code() {
+            Some(0) => UpdateChoice::UpdateNow,
+            Some(1) => UpdateChoice::Skip,
+            _ => UpdateChoice::Later,
+        };
+    }
+    for tool in ["wofi", "rofi"] {
+        if let Some(choice) = dmenu_prompt(tool, tag, current) {
+            return choice;
+        }
+    }
+    crate::log(
+        "[update] no dialog tool found (zenity, kdialog, wofi or rofi) \
+         — update manually from the releases page or install one for prompts",
+    );
+    UpdateChoice::Later
 }
 
 async fn check(client: &reqwest::Client) -> Result<bool, String> {
