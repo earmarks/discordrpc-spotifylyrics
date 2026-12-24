@@ -534,9 +534,6 @@ async fn lanyard_art(
     song: &str,
     artist: &str,
 ) -> Option<ArtLookup> {
-    // Uses the local Discord user's own id from RPC READY; never hardcoded.
-    // Lanyard exposes that user's Discord Spotify activity with the exact
-    // i.scdn.co album_art_url.
     let user_id = discord::user_id()?;
     let res = client
         .get(format!(
