@@ -28,7 +28,6 @@ struct Spotify {
     song: String,
     artist: String,
     album_art_url: Option<String>,
-    track_id: Option<String>,
     timestamps: Option<SpotifyTimestamps>,
 }
 
@@ -40,7 +39,6 @@ struct AppState {
     last_sent_index: usize,
     fetch_id: u64,
     fetching: bool,
-    art_ready: bool,
     paused: bool,
     paused_position_ms: i64,
     presence_active: bool,
@@ -289,13 +287,10 @@ fn build_activity(
 ) -> Value {
     let mut activity = serde_json::Map::new();
     activity.insert("name".to_string(), json!("Spotify"));
-    let url = match spotify.track_id.as_deref().filter(|id| !id.is_empty()) {
-        Some(track_id) => format!("https://open.spotify.com/track/{}", track_id),
-        None => format!(
-            "https://open.spotify.com/search/{}",
-            encode_query(&format!("{} {}", spotify.song, spotify.artist))
-        ),
-    };
+    let url = format!(
+        "https://open.spotify.com/search/{}",
+        encode_query(&format!("{} {}", spotify.song, spotify.artist))
+    );
     activity.insert(
         "buttons".to_string(),
         json!([{ "label": "Listen on Spotify", "url": url }]),
@@ -371,7 +366,7 @@ async fn sync_tick(app: &Arc<App>) {
         let Some(spotify) = st.spotify.clone() else {
             return;
         };
-        if st.paused || !st.art_ready {
+        if st.paused {
             return;
         }
         let elapsed = elapsed_seconds(&spotify, now);
@@ -546,57 +541,6 @@ fn text_similarity(a: &str, b: &str) -> i32 {
     base
 }
 
-struct ArtLookup {
-    url: Option<String>,
-    track_id: Option<String>,
-}
-
-async fn lanyard_art(
-    client: &reqwest::Client,
-    song: &str,
-    artist: &str,
-) -> Option<ArtLookup> {
-    let user_id = discord::user_id()?;
-    let res = client
-        .get(format!(
-            "https://api.lanyard.rest/v1/users/{}",
-            user_id
-        ))
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-        .ok()?;
-    if !res.status().is_success() {
-        return None;
-    }
-    let v = res.json::<Value>().await.ok()?;
-    if v.get("success").and_then(|x| x.as_bool()) != Some(true) {
-        return None;
-    }
-    let spotify = v.pointer("/data/spotify")?;
-    let lanyard_song = spotify.get("song").and_then(|x| x.as_str())?;
-    let lanyard_artist = spotify.get("artist").and_then(|x| x.as_str())?;
-    if text_similarity(lanyard_song, song) < 60
-        || text_similarity(lanyard_artist, artist) < 50
-    {
-        return None;
-    }
-    let url = spotify
-        .get("album_art_url")
-        .and_then(|x| x.as_str())
-        .filter(|u| !u.is_empty())?
-        .to_string();
-    let track_id = spotify
-        .get("track_id")
-        .and_then(|x| x.as_str())
-        .filter(|id| !id.is_empty())
-        .map(|id| id.to_string());
-    Some(ArtLookup {
-        url: Some(url),
-        track_id,
-    })
-}
-
 struct ArtCandidate {
     title: String,
     artist: String,
@@ -757,15 +701,7 @@ async fn lookup_art(
     song: &str,
     artist: &str,
     album: &str,
-) -> ArtLookup {
-    for attempt in 0..5 {
-        if let Some(found) = lanyard_art(client, song, artist).await {
-            return found;
-        }
-        if attempt < 4 {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-    }
+) -> Option<String> {
     let (mut candidates, itunes) = tokio::join!(
         deezer_art(client, song, artist),
         itunes_art(client, song, artist)
@@ -778,10 +714,7 @@ async fn lookup_art(
             song, artist, album
         ));
     }
-    ArtLookup {
-        url,
-        track_id: None,
-    }
+    url
 }
 
 async fn load_track(
@@ -791,20 +724,18 @@ async fn load_track(
     album: String,
     id: u64,
 ) {
-    let art = lookup_art(&app.http, &song, &artist, &album).await;
+    let url = lookup_art(&app.http, &song, &artist, &album).await;
     {
         let mut st = app.state.lock().unwrap();
         if st.fetch_id != id {
             return;
         }
         if let Some(spotify) = st.spotify.as_mut() {
-            spotify.album_art_url = art.url;
-            if art.track_id.is_some() {
-                spotify.track_id = art.track_id;
+            if url.is_some() {
+                spotify.album_art_url = url;
+                st.last_sent = None;
+                st.last_sent_index = usize::MAX;
             }
-            st.art_ready = true;
-            st.last_sent = None;
-            st.last_sent_index = usize::MAX;
         } else {
             return;
         }
@@ -837,7 +768,6 @@ fn clear_track_state(st: &mut AppState) -> bool {
     st.last_sent = None;
     st.last_sent_index = usize::MAX;
     st.fetching = false;
-    st.art_ready = false;
     st.paused = false;
     st.paused_position_ms = 0;
     st.fetch_id += 1;
@@ -983,7 +913,6 @@ async fn handle_track(app: Arc<App>, snapshot: Option<media::TrackSnapshot>) {
                 song: snapshot.title.clone(),
                 artist: snapshot.artist.clone(),
                 album_art_url: None,
-                track_id: None,
                 timestamps: Some(anchor_timestamps(now, reported_pos_ms, duration_ms)),
             });
             st.lyrics.clear();
@@ -991,7 +920,6 @@ async fn handle_track(app: Arc<App>, snapshot: Option<media::TrackSnapshot>) {
             st.last_sent = None;
             st.last_sent_index = usize::MAX;
             st.fetching = true;
-            st.art_ready = false;
             st.paused = false;
             st.paused_position_ms = 0;
             st.fetch_id += 1;
@@ -1004,13 +932,7 @@ async fn handle_track(app: Arc<App>, snapshot: Option<media::TrackSnapshot>) {
             clear_rpc(&app);
         }
         TrackAction::Resumed => {
-            let ready = {
-                let st = app.state.lock().unwrap();
-                st.art_ready && !st.paused
-            };
-            if ready {
-                sync_tick(&app).await;
-            }
+            sync_tick(&app).await;
         }
         TrackAction::New { id } => {
             let song = snapshot.title.clone();
@@ -1065,7 +987,6 @@ async fn main() {
             last_sent_index: usize::MAX,
             fetch_id: 0,
             fetching: false,
-            art_ready: true,
             paused: false,
             paused_position_ms: 0,
             presence_active: false,
