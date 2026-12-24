@@ -386,7 +386,7 @@ async function fetchLyrics(song, artist, album, id) {
   try {
     const controller = new AbortController();
     const t = setTimeout(() => controller.abort(), 10000);
-    const res = await fetch(`https://lrclib.net/api/get?${params}`, {
+    const res = await fetch(`https://lrclib.schuh.wtf/api/get?${params}`, {
       signal: controller.signal,
     });
     clearTimeout(t);
@@ -482,12 +482,12 @@ function syncTick() {
     (Date.now() - (spotify.timestamps?.start || Date.now())) / 1000;
 
   if (lyrics.length > 0) {
-    if (lineIndex >= lyrics.length) lineIndex = Math.max(0, lyrics.length - 2);
+    if (lineIndex >= lyrics.length) lineIndex = Math.max(0, lyrics.length - 3);
     while (
-      lineIndex < lyrics.length - 2 &&
-      lyrics[lineIndex + 2].time <= elapsed
+      lineIndex + 3 < lyrics.length &&
+      lyrics[lineIndex + 3].time <= elapsed
     ) {
-      lineIndex += 2;
+      lineIndex += 3;
     }
   }
 
@@ -496,38 +496,52 @@ function syncTick() {
     lyrics.length > 0 && lineIndex + 1 < lyrics.length
       ? lyrics[lineIndex + 1].text
       : null;
-  const pairKey = current + "|||" + preview;
+  const third =
+    lyrics.length > 0 && lineIndex + 2 < lyrics.length
+      ? lyrics[lineIndex + 2].text
+      : null;
+  const pairKey = current + "|||" + preview + "|||" + third;
 
   if (pairKey === lastSent && lineIndex === lastSentIndex) return;
   lastSent = pairKey;
   lastSentIndex = lineIndex;
   log(
-    `[rpc] send: "${(current || "♫ ").substring(0, 50)}" | "${(preview || "♫ ").substring(0, 50)}"`,
+    `[rpc] send: "${(current || "♫ ").substring(0, 50)}" | "${(preview || "♫ ").substring(0, 50)}" | "${(third || "♫ ").substring(0, 50)}"`,
   );
   updateTrayStatus(spotify ? `♪ ${spotify.song} — ${spotify.artist}` : "Idle");
 
-  const albumArtId = spotify.album_art_url?.match(/\/image\/(.+)$/)?.[1];
-
-  let details, state;
+  let details, state, thirdText;
   if (lyrics.length > 0) {
     details = (current || "♪").substring(0, 128);
     state = (preview || "♫ ").substring(0, 128);
+    thirdText = third ? third.substring(0, 128) : undefined;
   } else if (fetching) {
     details = "Fetching lyrics...";
     state = "♫ ";
+    thirdText = spotify.album || spotify.song;
   } else {
     details = `${spotify.song}`.substring(0, 128);
     state = "Lyrics not found";
+    thirdText = spotify.album || spotify.song;
   }
 
   rpc
-    .setActivity({
-      details,
-      state,
-      largeImageKey: albumArtId ? `spotify:${albumArtId}` : undefined,
-      largeImageText: spotify.album || spotify.song,
-      startTimestamp: Math.floor((appStartTime || Date.now()) / 1000),
-      instance: false,
+    .request("SET_ACTIVITY", {
+      pid: process.pid,
+      activity: {
+        name: (spotify.song || "").substring(0, 128),
+        type: 2,
+        details,
+        state,
+        timestamps: {
+          start: Math.floor((appStartTime || Date.now()) / 1000),
+        },
+        assets: {
+          large_image: spotify.album_art_url || undefined,
+          large_text: thirdText,
+        },
+        instance: false,
+      },
     })
     .catch((err) => {
       if (err.message && err.message.toLowerCase().includes("rate")) {
