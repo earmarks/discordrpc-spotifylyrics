@@ -40,12 +40,14 @@ mod imp {
         )?;
         let sessions = manager.GetSessions().ok()?;
         let mut spotify = None;
-        let mut music = None;
         for candidate in sessions {
             let app_id = candidate
                 .SourceAppUserModelId()
                 .map(|s| s.to_string().to_lowercase())
                 .unwrap_or_default();
+            if !app_id.contains("spotify") {
+                continue;
+            }
             let Some(op) = candidate.TryGetMediaPropertiesAsync().ok() else {
                 continue;
             };
@@ -62,15 +64,10 @@ mod imp {
             ) {
                 continue;
             }
-            let is_spotify = app_id.contains("spotify");
-            let is_music = matches!(playback_type, Some(MediaPlaybackType::Music));
-            if is_spotify && spotify.is_none() {
-                spotify = Some((candidate, props));
-            } else if is_music && music.is_none() {
-                music = Some((candidate, props));
-            }
+            spotify = Some((candidate, props));
+            break;
         }
-        let (session, props) = spotify.or(music)?;
+        let (session, props) = spotify?;
         let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
         if title.trim().is_empty() {
             return None;
@@ -226,10 +223,13 @@ mod imp {
         let mut players: Vec<String> = names
             .iter()
             .map(|n| n.to_string())
-            .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
+            .filter(|n| {
+                let lower = n.to_lowercase();
+                lower.starts_with("org.mpris.MediaPlayer2.") && lower.contains("spotify")
+            })
             .filter(|n| !blocked(n))
             .collect();
-        players.sort_by_key(|n| if n.to_lowercase().contains("spotify") { 0 } else { 1 });
+        players.sort();
         for name in players {
             if let Some(snapshot) = query_player(conn, &name).await {
                 return Some(snapshot);

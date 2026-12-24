@@ -42,6 +42,7 @@ struct AppState {
     fetching: bool,
     art_ready: bool,
     paused: bool,
+    paused_position_ms: i64,
     presence_active: bool,
     last_spotify_key: Option<String>,
     lyric_cache: HashMap<String, Option<String>>,
@@ -225,6 +226,28 @@ fn save_cache(cache: &HashMap<String, Option<String>>, path: &PathBuf) {
     if let Ok(data) = serde_json::to_string(cache) {
         let _ = fs::write(path, data);
     }
+}
+
+fn anchor_timestamps(now: i64, position_ms: i64, duration_ms: i64) -> SpotifyTimestamps {
+    let pos = position_ms.max(0);
+    let start = now - pos;
+    let end = if duration_ms > 0 {
+        Some(start + duration_ms)
+    } else {
+        None
+    };
+    SpotifyTimestamps {
+        start: Some(start),
+        end,
+    }
+}
+
+fn predicted_position_ms(timestamps: &Option<SpotifyTimestamps>, now: i64) -> i64 {
+    timestamps
+        .as_ref()
+        .and_then(|t| t.start)
+        .map(|start| (now - start).max(0))
+        .unwrap_or(0)
 }
 
 fn elapsed_seconds(spotify: &Spotify, now_ms: i64) -> f64 {
@@ -511,13 +534,14 @@ async fn lanyard_art(
     song: &str,
     artist: &str,
 ) -> Option<ArtLookup> {
-    // Same source milproject.xyz uses: Lanyard exposes Discord's native
-    // Spotify activity, including the exact i.scdn.co album_art_url.
-    const LANYARD_USER_ID: &str = "1125787079654260777";
+    // Uses the local Discord user's own id from RPC READY; never hardcoded.
+    // Lanyard exposes that user's Discord Spotify activity with the exact
+    // i.scdn.co album_art_url.
+    let user_id = discord::user_id()?;
     let res = client
         .get(format!(
             "https://api.lanyard.rest/v1/users/{}",
-            LANYARD_USER_ID
+            user_id
         ))
         .timeout(Duration::from_secs(8))
         .send()
@@ -554,6 +578,161 @@ async fn lanyard_art(
     })
 }
 
+struct ArtCandidate {
+    title: String,
+    artist: String,
+    album: String,
+    url: String,
+}
+
+fn pick_art(
+    candidates: Vec<ArtCandidate>,
+    song: &str,
+    artist: &str,
+    album: &str,
+) -> Option<String> {
+    let mut best: Option<(i32, String)> = None;
+    for c in candidates {
+        if c.url.trim().is_empty() {
+            continue;
+        }
+        let title_sim = text_similarity(&c.title, song);
+        let artist_sim = text_similarity(&c.artist, artist);
+        if title_sim < 60 || artist_sim < 50 {
+            continue;
+        }
+        let mut score = title_sim * 2 + artist_sim * 2;
+        if !album.trim().is_empty() {
+            score += text_similarity(&c.album, album);
+        }
+        if best.as_ref().map_or(true, |(s, _)| score > *s) {
+            best = Some((score, c.url));
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
+async fn deezer_art(
+    client: &reqwest::Client,
+    song: &str,
+    artist: &str,
+) -> Vec<ArtCandidate> {
+    let term = format!("{} {}", song, artist);
+    let mut out = Vec::new();
+    let Ok(res) = client
+        .get("https://api.deezer.com/search")
+        .query(&[("q", term.as_str()), ("limit", "10")])
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    else {
+        return out;
+    };
+    if !res.status().is_success() {
+        return out;
+    }
+    let Ok(v) = res.json::<Value>().await else {
+        return out;
+    };
+    let Some(data) = v.get("data").and_then(|d| d.as_array()) else {
+        return out;
+    };
+    for item in data {
+        let Some(url) = item
+            .pointer("/album/cover_xl")
+            .and_then(|x| x.as_str())
+            .filter(|u| !u.is_empty())
+            .or_else(|| {
+                item.pointer("/album/cover_big")
+                    .and_then(|x| x.as_str())
+                    .filter(|u| !u.is_empty())
+            })
+        else {
+            continue;
+        };
+        out.push(ArtCandidate {
+            title: item
+                .get("title")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            artist: item
+                .pointer("/artist/name")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            album: item
+                .pointer("/album/title")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            url: url.to_string(),
+        });
+    }
+    out
+}
+
+async fn itunes_art(
+    client: &reqwest::Client,
+    song: &str,
+    artist: &str,
+) -> Vec<ArtCandidate> {
+    let term = format!("{} {}", song, artist);
+    let mut out = Vec::new();
+    let Ok(res) = client
+        .get("https://itunes.apple.com/search")
+        .query(&[
+            ("term", term.as_str()),
+            ("media", "music"),
+            ("entity", "song"),
+            ("limit", "25"),
+        ])
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    else {
+        return out;
+    };
+    if !res.status().is_success() {
+        return out;
+    }
+    let Ok(v) = res.json::<Value>().await else {
+        return out;
+    };
+    let Some(results) = v.get("results").and_then(|r| r.as_array()) else {
+        return out;
+    };
+    for item in results {
+        let Some(url) = item
+            .get("artworkUrl100")
+            .and_then(|x| x.as_str())
+            .map(|u| u.replace("100x100", "600x600"))
+            .filter(|u| !u.is_empty())
+        else {
+            continue;
+        };
+        out.push(ArtCandidate {
+            title: item
+                .get("trackName")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            artist: item
+                .get("artistName")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            album: item
+                .get("collectionName")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            url,
+        });
+    }
+    out
+}
+
 async fn lookup_art(
     client: &reqwest::Client,
     song: &str,
@@ -568,12 +747,20 @@ async fn lookup_art(
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
-    log(&format!(
-        "[art] no Discord Spotify cover for \"{}\" — {} ({})",
-        song, artist, album
-    ));
+    let (mut candidates, itunes) = tokio::join!(
+        deezer_art(client, song, artist),
+        itunes_art(client, song, artist)
+    );
+    candidates.extend(itunes);
+    let url = pick_art(candidates, song, artist, album);
+    if url.is_none() {
+        log(&format!(
+            "[art] no matching cover for \"{}\" — {} ({})",
+            song, artist, album
+        ));
+    }
     ArtLookup {
-        url: None,
+        url,
         track_id: None,
     }
 }
@@ -632,6 +819,7 @@ fn clear_track_state(st: &mut AppState) -> bool {
     st.fetching = false;
     st.art_ready = false;
     st.paused = false;
+    st.paused_position_ms = 0;
     st.fetch_id += 1;
     had
 }
@@ -658,16 +846,8 @@ async fn handle_track(app: Arc<App>, snapshot: Option<media::TrackSnapshot>) {
     };
 
     let now = now_ms();
-    let start = now - snapshot.position_ms.max(0);
-    let end = if snapshot.duration_ms > 0 {
-        Some(start + snapshot.duration_ms)
-    } else {
-        None
-    };
-    let timestamps = SpotifyTimestamps {
-        start: Some(start),
-        end,
-    };
+    let duration_ms = snapshot.duration_ms.max(0);
+    let reported_pos_ms = snapshot.position_ms.max(0);
     let key = format!(
         "{}|{}|{}",
         snapshot.title.trim(),
@@ -684,9 +864,13 @@ async fn handle_track(app: Arc<App>, snapshot: Option<media::TrackSnapshot>) {
                     st.paused = true;
                     st.last_sent = None;
                     st.last_sent_index = usize::MAX;
-                    if let Some(spotify) = st.spotify.as_mut() {
-                        spotify.timestamps = Some(timestamps);
-                    }
+                    let spotify = st.spotify.as_ref().unwrap();
+                    let paused_pos = predicted_position_ms(&spotify.timestamps, now);
+                    st.paused_position_ms = if duration_ms > 0 {
+                        paused_pos.min(duration_ms)
+                    } else {
+                        paused_pos
+                    };
                     log("[spotify] paused");
                     TrackAction::Paused
                 } else {
@@ -705,38 +889,67 @@ async fn handle_track(app: Arc<App>, snapshot: Option<media::TrackSnapshot>) {
         } else if same_track {
             let was_paused = st.paused;
             st.paused = false;
+            let paused_pos = st.paused_position_ms;
+            st.paused_position_ms = 0;
+            let mut refresh = was_paused;
             if let Some(spotify) = st.spotify.as_mut() {
-                let old_start = spotify.timestamps.as_ref().and_then(|t| t.start);
-                spotify.timestamps = Some(timestamps);
-                if !was_paused {
+                if was_paused {
+                    let resume_pos = if reported_pos_ms >= 3000
+                        && (reported_pos_ms - paused_pos).abs() > 3000
+                    {
+                        reported_pos_ms
+                    } else if paused_pos >= 2000 && reported_pos_ms < 2000 {
+                        paused_pos
+                    } else {
+                        reported_pos_ms
+                    };
+                    spotify.timestamps =
+                        Some(anchor_timestamps(now, resume_pos, duration_ms));
+                } else {
+                    let old_start = spotify.timestamps.as_ref().and_then(|t| t.start);
                     if let Some(old) = old_start {
-                        let predicted = now - old;
-                        if (predicted - snapshot.position_ms).abs() > 2000 {
-                            st.last_sent = None;
-                            st.last_sent_index = usize::MAX;
+                        let predicted = (now - old).max(0);
+                        let should_reanchor = (reported_pos_ms >= 2000
+                            && (predicted - reported_pos_ms).abs() > 3000)
+                            || (predicted < 1500
+                                && reported_pos_ms < 1500
+                                && (predicted - reported_pos_ms).abs() > 1000);
+                        if should_reanchor {
+                            spotify.timestamps =
+                                Some(anchor_timestamps(now, reported_pos_ms, duration_ms));
+                            refresh = true;
+                        } else if let Some(t) = spotify.timestamps.as_mut() {
+                            if t.end.is_none() && duration_ms > 0 {
+                                if let Some(start) = t.start {
+                                    t.end = Some(start + duration_ms);
+                                }
+                            }
                         }
+                    } else {
+                        spotify.timestamps =
+                            Some(anchor_timestamps(now, reported_pos_ms, duration_ms));
+                        refresh = true;
                     }
                 }
             }
-            if was_paused {
-                let elapsed = elapsed_seconds(st.spotify.as_ref().unwrap(), now);
-                if !st.lyrics.is_empty() {
-                    st.line_index = lyric_index_at(&st.lyrics, elapsed);
+            let elapsed = elapsed_seconds(st.spotify.as_ref().unwrap(), now);
+            if !st.lyrics.is_empty() {
+                let idx = lyric_index_at(&st.lyrics, elapsed);
+                if idx != st.line_index {
+                    st.line_index = idx;
+                    refresh = true;
                 }
+            }
+            if refresh {
                 st.last_sent = None;
                 st.last_sent_index = usize::MAX;
+            }
+            if was_paused {
                 log("[spotify] resumed");
                 TrackAction::Resumed
+            } else if refresh {
+                TrackAction::Resumed
             } else {
-                let elapsed = elapsed_seconds(st.spotify.as_ref().unwrap(), now);
-                if !st.lyrics.is_empty() {
-                    let idx = lyric_index_at(&st.lyrics, elapsed);
-                    if idx != st.line_index {
-                        st.line_index = idx;
-                        st.last_sent = None;
-                        st.last_sent_index = usize::MAX;
-                    }
-                }
                 TrackAction::Same
             }
         } else {
@@ -751,7 +964,7 @@ async fn handle_track(app: Arc<App>, snapshot: Option<media::TrackSnapshot>) {
                 artist: snapshot.artist.clone(),
                 album_art_url: None,
                 track_id: None,
-                timestamps: Some(timestamps),
+                timestamps: Some(anchor_timestamps(now, reported_pos_ms, duration_ms)),
             });
             st.lyrics.clear();
             st.line_index = 0;
@@ -760,6 +973,7 @@ async fn handle_track(app: Arc<App>, snapshot: Option<media::TrackSnapshot>) {
             st.fetching = true;
             st.art_ready = false;
             st.paused = false;
+            st.paused_position_ms = 0;
             st.fetch_id += 1;
             TrackAction::New { id: st.fetch_id }
         }
@@ -833,6 +1047,7 @@ async fn main() {
             fetching: false,
             art_ready: true,
             paused: false,
+            paused_position_ms: 0,
             presence_active: false,
             last_spotify_key: None,
             lyric_cache,

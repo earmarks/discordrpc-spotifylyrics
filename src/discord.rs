@@ -1,11 +1,19 @@
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
+
+static READY_USER_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+pub fn user_id() -> Option<String> {
+    READY_USER_ID
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|v| v.clone()))
+}
 
 #[cfg(windows)]
 type Stream = tokio::net::windows::named_pipe::NamedPipeClient;
@@ -91,6 +99,16 @@ async fn connect(app_id: &str) -> Result<Connection, String> {
         .map_err(|_| "handshake timed out".to_string())?
         .map_err(|e| e.to_string())?;
     if ready.get("evt").and_then(|v| v.as_str()) == Some("READY") {
+        if let Some(id) = ready
+            .pointer("/data/user/id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+        {
+            let slot = READY_USER_ID.get_or_init(|| Mutex::new(None));
+            if let Ok(mut current) = slot.lock() {
+                *current = Some(id.to_string());
+            }
+        }
         Ok(Connection { rd, wr })
     } else {
         Err(format!("handshake failed: {}", ready))
