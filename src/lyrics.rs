@@ -53,8 +53,30 @@ pub async fn fetch_synced(
     artist: &str,
     album: &str,
 ) -> FetchOutcome {
+    let mut saw_error = false;
+    for host in ["https://lrclib.schuh.wtf", "https://lrclib.net"] {
+        match fetch_from(client, host, song, artist, album).await {
+            FetchOutcome::Synced(lrc) => return FetchOutcome::Synced(lrc),
+            FetchOutcome::NoLyrics => {}
+            FetchOutcome::Error(_) => saw_error = true,
+        }
+    }
+    if saw_error {
+        FetchOutcome::Error("lyrics unavailable".to_string())
+    } else {
+        FetchOutcome::NoLyrics
+    }
+}
+
+async fn fetch_from(
+    client: &reqwest::Client,
+    host: &str,
+    song: &str,
+    artist: &str,
+    album: &str,
+) -> FetchOutcome {
     let res = client
-        .get("https://lrclib.schuh.wtf/api/get")
+        .get(format!("{}/api/get", host))
         .query(&[
             ("track_name", song),
             ("artist_name", artist),
@@ -65,7 +87,10 @@ pub async fn fetch_synced(
         .await;
     let res = match res {
         Ok(r) => r,
-        Err(e) => return FetchOutcome::Error(e.to_string()),
+        Err(e) => {
+            crate::log(&format!("[lyrics] {} failed: {}", host, e));
+            return FetchOutcome::Error(e.to_string());
+        }
     };
     let status = res.status();
     if !status.is_success() {
@@ -73,7 +98,10 @@ pub async fn fetch_synced(
     }
     let data: Value = match res.json().await {
         Ok(v) => v,
-        Err(e) => return FetchOutcome::Error(e.to_string()),
+        Err(e) => {
+            crate::log(&format!("[lyrics] {} bad response: {}", host, e));
+            return FetchOutcome::Error(e.to_string());
+        }
     };
     match data.get("syncedLyrics").and_then(|v| v.as_str()) {
         Some(lrc) if !lrc.is_empty() => FetchOutcome::Synced(lrc.to_string()),
