@@ -349,8 +349,8 @@ fn clear_rpc(app: &Arc<App>) {
         was
     };
     if was_active {
-        *app.latest_activity.lock().unwrap() = json!({});
-        let _ = app.rpc_tx.send(json!({}));
+        *app.latest_activity.lock().unwrap() = Value::Null;
+        let _ = app.rpc_tx.send(Value::Null);
     }
 }
 
@@ -1008,12 +1008,12 @@ async fn main() {
         .user_agent(format!("spotify-lyrics-rpc/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("http client");
-    let (rpc_tx, rpc_rx) = watch::channel::<Value>(json!({}));
+    let (rpc_tx, rpc_rx) = watch::channel::<Value>(Value::Null);
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<tray::TrayEvent>();
     let (media_tx, mut media_rx) = mpsc::unbounded_channel::<media::MediaPoll>();
     tray::init_tray(tray_tx);
     media::spawn(media_tx);
-    let latest_activity = Arc::new(Mutex::new(json!({})));
+    let latest_activity = Arc::new(Mutex::new(Value::Null));
     let app = Arc::new(App {
         state: Mutex::new(AppState {
             spotify: None,
@@ -1072,8 +1072,8 @@ async fn main() {
         }
     }
 
-    *app.latest_activity.lock().unwrap() = json!({});
-    let _ = app.rpc_tx.send(json!({}));
+    *app.latest_activity.lock().unwrap() = Value::Null;
+    let _ = app.rpc_tx.send(Value::Null);
     tokio::time::sleep(Duration::from_millis(300)).await;
     tray::shutdown();
 }
