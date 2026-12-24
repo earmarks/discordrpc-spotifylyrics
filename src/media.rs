@@ -34,10 +34,13 @@ mod imp {
         }
     }
 
-    pub fn now_playing() -> Option<TrackSnapshot> {
-        let manager = wait(
-            GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?,
-        )?;
+    pub fn request_manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
+        wait(GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?)
+    }
+
+    pub fn now_playing(
+        manager: &GlobalSystemMediaTransportControlsSessionManager,
+    ) -> Option<TrackSnapshot> {
         let sessions = manager.GetSessions().ok()?;
         let mut spotify = None;
         for candidate in sessions {
@@ -241,12 +244,20 @@ mod imp {
 
 #[cfg(windows)]
 pub fn spawn(tx: mpsc::UnboundedSender<Option<TrackSnapshot>>) {
-    std::thread::spawn(move || loop {
-        let snapshot = imp::now_playing();
-        if tx.send(snapshot).is_err() {
-            break;
+    std::thread::spawn(move || {
+        let mut manager = imp::request_manager();
+        loop {
+            if manager.is_none() {
+                manager = imp::request_manager();
+            }
+            let snapshot = manager
+                .as_ref()
+                .and_then(|m| imp::now_playing(m));
+            if tx.send(snapshot).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
-        std::thread::sleep(Duration::from_millis(200));
     });
 }
 

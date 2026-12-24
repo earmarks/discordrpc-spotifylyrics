@@ -13,7 +13,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const CLIENT_ID: &str = "1126057621254852678";
 
@@ -52,7 +52,7 @@ struct AppState {
 
 struct App {
     state: Mutex<AppState>,
-    rpc_tx: mpsc::UnboundedSender<Value>,
+    rpc_tx: watch::Sender<Value>,
     latest_activity: Arc<Mutex<Value>>,
     http: reqwest::Client,
 }
@@ -71,6 +71,28 @@ fn log(msg: &str) {
         .unwrap_or(0);
     println!("[{}] {}", secs, msg);
 }
+
+#[cfg(windows)]
+fn trim_memory() {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetProcessWorkingSetSize(h: *mut c_void, min: usize, max: usize) -> i32;
+        fn GetProcessHeap() -> *mut c_void;
+        fn HeapCompact(heap: *mut c_void, flags: u32) -> usize;
+    }
+    unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            HeapCompact(heap, 0);
+        }
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_memory() {}
 
 fn truncate_chars(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
@@ -795,6 +817,7 @@ async fn load_track(
         }
     }
     fetch_lyrics(app, song, artist, album, id).await;
+    trim_memory();
 }
 
 enum TrackAction {
@@ -1027,7 +1050,7 @@ async fn main() {
         .user_agent(format!("spotify-lyrics-rpc/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("http client");
-    let (rpc_tx, rpc_rx) = mpsc::unbounded_channel::<Value>();
+    let (rpc_tx, rpc_rx) = watch::channel::<Value>(Value::Null);
     let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<tray::TrayEvent>();
     let (media_tx, mut media_rx) = mpsc::unbounded_channel::<Option<media::TrackSnapshot>>();
     tray::init_tray(tray_tx);
@@ -1065,10 +1088,15 @@ async fn main() {
 
     let mut interval = tokio::time::interval(Duration::from_millis(200));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_trim = now_ms();
     loop {
         tokio::select! {
             _ = interval.tick() => {
                 sync_tick(&app).await;
+                if now_ms() - last_trim >= 60_000 {
+                    last_trim = now_ms();
+                    trim_memory();
+                }
             }
             snapshot = media_rx.recv() => {
                 if let Some(snapshot) = snapshot {

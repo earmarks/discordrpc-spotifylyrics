@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
@@ -130,7 +130,7 @@ async fn write_activity(wr: &mut tokio::io::WriteHalf<Stream>, nonce: u64, activ
 
 pub async fn run(
     app_id: String,
-    mut rx: mpsc::UnboundedReceiver<Value>,
+    mut rx: watch::Receiver<Value>,
     latest: Arc<Mutex<Value>>,
 ) {
     let mut nonce: u64 = 0;
@@ -155,6 +155,7 @@ pub async fn run(
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
+        let _ = rx.borrow_and_update();
         let mut rd = conn.rd;
         let mut wr = conn.wr;
         let reader = tokio::spawn(async move {
@@ -177,19 +178,16 @@ pub async fn run(
         });
         let mut reader = reader;
         loop {
-            let mut activity = tokio::select! {
-                msg = rx.recv() => {
-                    let Some(activity) = msg else {
+            let activity = tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
                         reader.abort();
                         return;
-                    };
-                    activity
+                    }
+                    rx.borrow_and_update().clone()
                 }
                 _ = &mut reader => break,
             };
-            while let Ok(newer) = rx.try_recv() {
-                activity = newer;
-            }
             nonce += 1;
             if let Err(e) = write_activity(&mut wr, nonce, &activity).await {
                 log(&format!("[rpc] write failed: {}", e));
