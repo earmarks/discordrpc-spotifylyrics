@@ -1,3 +1,5 @@
+5 mb ram btw btw btw
+
 Spotify lyrics RPC, rewritten in Rust as a lightweight tray app with no window.
 
 It reads the current Spotify track from the system media session (Windows SMTC / Linux MPRIS), fetches synced lyrics from LRCLIB, and displays them in Discord.
