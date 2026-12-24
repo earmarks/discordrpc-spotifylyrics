@@ -953,6 +953,7 @@ async fn main() {
     if !single_instance::acquire(wait) {
         return;
     }
+    updater::cleanup_update_files();
 
     let app_dir = find_app_dir();
     let cache_path = lyrics_cache_path();

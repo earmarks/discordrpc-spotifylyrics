@@ -249,6 +249,21 @@ fn install_release(tag: &str, bytes: &[u8]) -> Result<(), String> {
     std::process::exit(0);
 }
 
+pub fn cleanup_update_files() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    for suffix in ["old", "new"] {
+        let _ = fs::remove_file(dir.join(format!("{}.{}", name, suffix)));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UpdateChoice {
     UpdateNow,
