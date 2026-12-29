@@ -411,6 +411,13 @@ async fn sync_tick(app: &Arc<App>) {
         if st.paused {
             return;
         }
+        if spotify
+            .album_art_url
+            .as_deref()
+            .map_or(true, |url| url.trim().is_empty())
+        {
+            return;
+        }
         if st.media_sampled_at_ms > 0 {
             let mut actual = st.media_position_ms
                 + (now - st.media_sampled_at_ms).max(0);
@@ -803,41 +810,41 @@ async fn load_track(
                 .as_ref()
                 .map_or(false, |s| s.album_art_url.is_none())
     };
-    let art_fut = {
+    let art_task = {
+        let app = app.clone();
         let client = app.http.clone();
         let song = song.clone();
         let artist = artist.clone();
         let album = album.clone();
         async move {
-            if need_art {
-                lookup_art(&client, &song, &artist, &album).await
-            } else {
-                None
+            if !need_art {
+                return;
+            }
+            let Some(url) = lookup_art(&client, &song, &artist, &album).await else {
+                return;
+            };
+            let applied = {
+                let mut st = app.state.lock().unwrap();
+                if st.fetch_id != id {
+                    false
+                } else if let Some(spotify) = st.spotify.as_mut() {
+                    spotify.album_art_url = Some(url);
+                    st.last_sent = None;
+                    st.last_sent_index = usize::MAX;
+                    true
+                } else {
+                    false
+                }
+            };
+            if applied {
+                sync_tick(&app).await;
             }
         }
     };
-    let (art_url, _) = tokio::join!(
-        art_fut,
+    tokio::join!(
+        art_task,
         fetch_lyrics(app.clone(), song, artist, album, id)
     );
-    if let Some(url) = art_url {
-        let applied = {
-            let mut st = app.state.lock().unwrap();
-            if st.fetch_id != id {
-                false
-            } else if let Some(spotify) = st.spotify.as_mut() {
-                spotify.album_art_url = Some(url);
-                st.last_sent = None;
-                st.last_sent_index = usize::MAX;
-                true
-            } else {
-                false
-            }
-        };
-        if applied {
-            sync_tick(&app).await;
-        }
-    }
     trim_memory();
 }
 
@@ -1060,7 +1067,11 @@ async fn handle_track(app: Arc<App>, poll: media::MediaPoll) {
             sync_tick(&app).await;
         }
         TrackAction::New { id } => {
-            sync_tick(&app).await;
+            if snapshot.art_url.trim().is_empty() {
+                clear_rpc(&app);
+            } else {
+                sync_tick(&app).await;
+            }
             let song = snapshot.title.clone();
             let artist = snapshot.artist.clone();
             let album = snapshot.album.clone();
